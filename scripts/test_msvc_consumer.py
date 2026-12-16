@@ -10,9 +10,9 @@ import unittest
 POWERSHELL = shutil.which('pwsh') or shutil.which('powershell.exe')
 CARGO = shutil.which('cargo')
 CONSUMER_COMMANDS = [
-    'test --locked --workspace --all-targets',
-    'run --locked -p kingfisher-vectorscan --example scan',
-    'build --locked --release -p kingfisher-vectorscan --example throughput',
+    'test --locked --workspace --all-targets --features native',
+    'run --locked -p kingfisher-vectorscan --features native --example scan',
+    'build --locked --release -p kingfisher-vectorscan --features native --example throughput',
 ]
 
 CONSUMER_HARNESS = r"""

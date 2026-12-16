@@ -1,5 +1,5 @@
-use crate::error::{AsResult, Error};
-use bitflags::bitflags;
+use crate::{AsResult, Error};
+use crate::{Pattern, ScanMode};
 use foreign_types::{foreign_type, ForeignType};
 use kingfisher_vectorscan_sys as hs;
 use std::{ffi::CString, mem::MaybeUninit, ptr, slice};
@@ -45,51 +45,13 @@ unsafe fn compile_error_drop(v: *mut hs::hs_compile_error_t) {
     }
 }
 
-bitflags! {
-    #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
-    pub struct Flag: u32 {
-        const CASELESS = hs::HS_FLAG_CASELESS;
-        const DOTALL = hs::HS_FLAG_DOTALL;
-        const MULTILINE = hs::HS_FLAG_MULTILINE;
-        const SINGLEMATCH = hs::HS_FLAG_SINGLEMATCH;
-        const ALLOWEMPTY = hs::HS_FLAG_ALLOWEMPTY;
-        const UTF8 = hs::HS_FLAG_UTF8;
-        const UCP = hs::HS_FLAG_UCP;
-        const PREFILTER = hs::HS_FLAG_PREFILTER;
-        const SOM_LEFTMOST = hs::HS_FLAG_SOM_LEFTMOST;
-        const COMBINATION = hs::HS_FLAG_COMBINATION;
-        const QUIET = hs::HS_FLAG_QUIET;
-    }
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Pattern {
-    expression: Vec<u8>,
-    flags: Flag,
-    id: Option<u32>,
-}
-
-impl Pattern {
-    pub fn new(expression: Vec<u8>, flags: Flag, id: Option<u32>) -> Self {
-        Self {
-            expression,
-            flags,
-            id,
-        }
-    }
-}
-
 impl Database {
     pub fn new(patterns: Vec<Pattern>, mode: ScanMode) -> Result<Self, Error> {
         let mut c_exprs = Vec::with_capacity(patterns.len());
         let mut c_flags = Vec::with_capacity(patterns.len());
         let mut c_ids = Vec::with_capacity(patterns.len());
-        for Pattern {
-            expression,
-            flags,
-            id,
-        } in patterns
-        {
+        for pattern in patterns {
+            let (expression, flags, id) = pattern.into_parts();
             c_exprs.push(CString::new(expression)?);
             c_flags.push(flags.bits());
             c_ids.push(id.unwrap_or(0));
@@ -281,17 +243,5 @@ impl CompileError {
     }
     fn expression(&self) -> i32 {
         unsafe { (*self.0.as_ptr()).expression }
-    }
-}
-
-bitflags! {
-    #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
-    pub struct ScanMode: u32 {
-        const BLOCK = hs::HS_MODE_BLOCK;
-        const VECTORED = hs::HS_MODE_VECTORED;
-        const STREAM = hs::HS_MODE_STREAM;
-        const SOM_SMALL = hs::HS_MODE_SOM_HORIZON_SMALL;
-        const SOM_MEDIUM = hs::HS_MODE_SOM_HORIZON_MEDIUM;
-        const SOM_LARGE = hs::HS_MODE_SOM_HORIZON_LARGE;
     }
 }

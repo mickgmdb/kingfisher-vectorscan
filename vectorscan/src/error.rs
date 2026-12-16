@@ -1,4 +1,4 @@
-use kingfisher_vectorscan_sys as ffi;
+// Numeric status codes are part of the public hs_common.h contract.
 use thiserror::Error;
 
 /// Hyperscan Error Codes
@@ -108,29 +108,29 @@ pub enum HyperscanErrorCode {
     UnknownErrorCode,
 }
 
-impl From<ffi::hs_error_t> for HyperscanErrorCode {
-    fn from(err: ffi::hs_error_t) -> Self {
+impl From<i32> for HyperscanErrorCode {
+    fn from(err: i32) -> Self {
         match err {
-            ffi::HS_INVALID => Self::Invalid,
-            ffi::HS_NOMEM => Self::Nomem,
-            ffi::HS_SCAN_TERMINATED => Self::ScanTerminated,
-            ffi::HS_COMPILER_ERROR => Self::CompilerError,
-            ffi::HS_DB_VERSION_ERROR => Self::DbVersionError,
-            ffi::HS_DB_PLATFORM_ERROR => Self::DbPlatformError,
-            ffi::HS_DB_MODE_ERROR => Self::DbModeError,
-            ffi::HS_BAD_ALIGN => Self::BadAlign,
-            ffi::HS_BAD_ALLOC => Self::BadAlloc,
-            ffi::HS_SCRATCH_IN_USE => Self::ScratchInUse,
-            ffi::HS_ARCH_ERROR => Self::ArchError,
-            ffi::HS_INSUFFICIENT_SPACE => Self::InsufficientSpace,
-            ffi::HS_UNKNOWN_ERROR => Self::UnknownError,
+            -1 => Self::Invalid,
+            -2 => Self::Nomem,
+            -3 => Self::ScanTerminated,
+            -4 => Self::CompilerError,
+            -5 => Self::DbVersionError,
+            -6 => Self::DbPlatformError,
+            -7 => Self::DbModeError,
+            -8 => Self::BadAlign,
+            -9 => Self::BadAlloc,
+            -10 => Self::ScratchInUse,
+            -11 => Self::ArchError,
+            -12 => Self::InsufficientSpace,
+            -13 => Self::UnknownError,
             _ => Self::UnknownErrorCode,
         }
     }
 }
 
-impl From<ffi::hs_error_t> for Error {
-    fn from(err: ffi::hs_error_t) -> Self {
+impl From<i32> for Error {
+    fn from(err: i32) -> Self {
         Error::Hyperscan(err.into(), err)
     }
 }
@@ -138,9 +138,9 @@ pub trait AsResult: Sized {
     fn ok(self) -> Result<(), Error>;
 }
 
-impl AsResult for ffi::hs_error_t {
+impl AsResult for i32 {
     fn ok(self) -> Result<(), Error> {
-        if self == ffi::HS_SUCCESS as ffi::hs_error_t {
+        if self == 0 {
             Ok(())
         } else {
             Err(self.into())

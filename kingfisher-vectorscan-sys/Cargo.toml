@@ -1,6 +1,6 @@
 [package]
 name = "kingfisher-vectorscan-sys"
-description = "Native bindings to the Vectorscan high-performance regex library"
+description = "Raw bindings to the Vectorscan high-performance regex library"
 readme = "README.md"
 
 build = "build.rs"
@@ -9,49 +9,56 @@ links = "hs"
 version = "0.1.4"
 authors = ["Brad Larsen <brad@bradfordlarsen.com>"]
 edition = "2021"
-rust-version = "1.73"
-license = "Apache-2.0 OR MIT"
+rust-version.workspace = true
+license.workspace = true
 repository = "https://github.com/micksmix/kingfisher-vectorscan"
-keywords = ["ffi", "bindings", "text", "regex"]
-categories = ["api-bindings", "parsing", "text-processing"]
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+vectorscan-capi = { path = "../vectorscan-capi", version = "0.1.4", optional = true }
 
 [features]
+default = ["rust"]
+rust = ["dep:vectorscan-capi"]
+native = ["dep:cc", "dep:cmake", "dep:sha2", "dep:flate2", "dep:tar"]
 # Always compile bundled Vectorscan instead of using release archives.
-build-from-source = []
+build-from-source = ["native"]
 # This feature causes `bindgen` to run to produce the raw Rust bindings to Vectorscan.
-gen = ["bindgen"]
+gen = ["native", "bindgen"]
 
 # This feature causes Vectorscan to build using available SIMD
 # microarchitecture support from the build system CPU, such as AVX2, AVX512,
 # SVE, and SVE2. The resulting binary will not be portable to CPUs that lack
 # SIMD support that the build system has.
-simd_specialization = []
+simd_specialization = ["native"]
 
 # This feature causes Vectorscan to build with code tuned for the
 # microarchitecture of the build system's CPU. The resulting binary will not be
 # portable to CPUs that lack SIMD support that the build system has.
-cpu_native = []
+cpu_native = ["native"]
 
 # This feature causes the Vectorscan unit test suite to be built and run at
 # crate build time.
-unit_hyperscan = []
+unit_hyperscan = ["native"]
 
 # This feature causes Vectorscan to build with address sanitizer enabled.
-asan = []
+asan = ["native"]
 
 [build-dependencies]
-cc = "1.0"
+cc = { version = "1.0", optional = true }
 bindgen = { version = "0.70", optional = true }
-cmake = "0.1"
-sha2 = "0.10"
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-tar = "0.4"
+cmake = { version = "0.1", optional = true }
+sha2 = { version = "0.10", optional = true }
+flate2 = { optional = true, version = "1", default-features = false, features = ["rust_backend"] }
+tar = { version = "0.4", optional = true }
 
 [dev-dependencies]
+libc = "0.2"
 sha2 = "0.10"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 tar = "0.4"
-tempfile = "3"
+tempfile = { version = "3", default-features = false }
 
 [lib]
 doctest = false

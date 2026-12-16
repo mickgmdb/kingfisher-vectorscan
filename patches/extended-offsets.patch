@@ -1,0 +1,166 @@
+--- a/vectorscan/src/rust/info.rs
++++ b/vectorscan/src/rust/info.rs
+@@ -285,6 +285,36 @@
+     matches!(h.kind(), HirKind::Alternation(_))
+ }
+ 
++// A Unicode class can have non-consecutive UTF-8 widths. In a
++// fixed context the compiler can discard each unreachable byte
++// path separately, even if their combined interval intersects.
++fn misses_class_width(hir: &Hir, low: u64, high: u64, at_entry: bool) -> bool {
++    let variable = |part: &Hir| {
++        let (lo, hi) = widths(part, 0);
++        lo != hi
++    };
++    let part = match hir.kind() {
++        HirKind::Concat(parts) => {
++            let mut candidates = parts.iter().filter(|part| variable(part));
++            let Some(part) = candidates.next() else {
++                return false;
++            };
++            if candidates.next().is_some() || (at_entry && !variable(&parts[0])) {
++                return false;
++            }
++            part
++        }
++        _ => hir,
++    };
++    let HirKind::Class(Class::Unicode(class)) = part.kind() else {
++        return false;
++    };
++    let fixed = widths(hir, 0).0 - widths(part, 0).0;
++    class.iter().all(|r| {
++        fixed + (r.end().len_utf8() as u64) < low || fixed + (r.start().len_utf8() as u64) > high
++    })
++}
++
+ impl Branch {
+     // pruneExtUnreachable checks each edge from a bounded repeat
+     // into the suffix. An overall width interval can span a gap
+@@ -318,6 +348,56 @@
+                     matches!(part.kind(), HirKind::Repetition(r) if widths(&r.sub, 0).0 > limit)
+                 });
+         }
++        // ComponentRepeat::last connects the mandatory (or first)
++        // and final copies directly to the following repeat. Its
++        // first copy and its skip have separate incoming edges.
++        // pruneExtUnreachable tests the interval on each such edge
++        // before removing any of them, so keep the later exits pooled.
++        let misses_pair = |pair: &[Hir]| {
++            let (HirKind::Repetition(a), HirKind::Repetition(b)) = (pair[0].kind(), pair[1].kind())
++            else {
++                return false;
++            };
++            let (Some(n), Some(m)) = (a.max, b.max) else {
++                return false;
++            };
++            if b.min != 0
++                || !a.sub.properties().look_set().is_empty()
++                || !b.sub.properties().look_set().is_empty()
++            {
++                return false;
++            }
++            let (left_min, left_max) = widths(&a.sub, 0);
++            let (right_min, right_max) = widths(&b.sub, 0);
++            if left_min <= 1 || right_min <= 1 {
++                return false;
++            }
++            // Finite branch width bounds all these products and sums.
++            let base_min = min - u64::from(a.min) * left_min;
++            let right_width = u64::from(m) * right_max;
++            let base_max = max - u64::from(n) * left_max - right_width;
++            let fits = |low: u32, high: u32| {
++                let start = base_min + u64::from(low) * left_min;
++                let end = base_max + u64::from(high) * left_max;
++                if start > limit {
++                    return false;
++                }
++                if end >= c.min_offset {
++                    return true; // Bypass the second repeat.
++                }
++                if start + right_min > limit || end + right_width < c.min_offset {
++                    return false;
++                }
++                // With multiple possible prefixes, only the entry
++                // vertices of the next copy have separate intervals.
++                // A shared prefix pools the later character paths.
++                m != 1
++                    || right_min == right_max
++                    || !misses_class_width(&b.sub, c.min_offset - end, limit - start, true)
++            };
++            let first = a.min.max(1);
++            !(a.min == 0 && fits(0, 0) || fits(first, first) || first < n && fits(first + 1, n))
++        };
+         let misses = |mut part: &Hir| {
+             while let HirKind::Capture(g) = part.kind() {
+                 part = &g.sub;
+@@ -327,6 +407,16 @@
+             };
+             let Some(count) = r.max else { return false };
+             let (step_min, step_max) = widths(&r.sub, 0);
++            // An optional body has a separate bypass edge. Check its
++            // character paths only if the bypass is out of range.
++            if count == 1
++                && r.min == 0
++                && step_min < step_max
++                && max.saturating_sub(step_max) == min
++                && misses_class_width(&r.sub, c.min_offset - min, limit - min, false)
++            {
++                return true;
++            }
+             if step_min <= 1 || step_max == u64::MAX {
+                 return false;
+             }
+@@ -339,7 +429,7 @@
+                 > (limit - other_min) / step_min
+         };
+         match hir.kind() {
+-            HirKind::Concat(parts) => parts.iter().any(misses),
++            HirKind::Concat(parts) => parts.iter().any(misses) || parts.windows(2).any(misses_pair),
+             HirKind::Repetition(_) => misses(hir),
+             _ => false,
+         }
+--- a/kingfisher-vectorscan/tests/hscollider.rs
++++ b/kingfisher-vectorscan/tests/hscollider.rs
+@@ -1232,3 +1232,41 @@
+         });
+     }
+ }
++
++#[cfg(feature = "native")]
++#[test]
++fn adjacent_repeat_exit_edges_obey_offsets() {
++    let unicode = Flag::ALLOWEMPTY | Flag::UTF8 | Flag::UCP | Flag::PREFILTER;
++    // Later copies can have a shared interval even when the precise
++    // set of possible match lengths contains a gap.
++    for (expr, flags, offset) in [
++        (r"^(?:[a🙂]Z)?(?:a|b)", unicode, 3),
++        (r"^(?:[a🙂]Z)?(?:a|b)", unicode, 5),
++        (r"^(?:[a🙂]Z)?(?:a|b)", unicode, 6),
++        (r"\Aa(?:[a🙂]Z)?\z|^abcd", unicode, 5),
++        (r"^(?:[aé三🙂]Z)?(?:a|b)", unicode, 5),
++        (r"^(?:aaa){0,2}(?:[a🙂]Z)?\z", unicode, 4),
++        (r"^(?:aaa){0,2}(?:[a🙂]Z)?\z", unicode, 5),
++        (r"\A(?:🙂){1,2}(?:Z[a🙂])?\z|^", unicode, 11),
++        (r"\A(?:🙂){1,2}(?:[a🙂]Z)?\z|^", unicode, 11),
++        (r"^(?:ab)?(?:cd)?", Flag::ALLOWEMPTY, 1),
++        (r"^(?:ab)?(?:cd)?", Flag::ALLOWEMPTY, 2),
++        (r"^(?:ab)?(?:cd)?", Flag::ALLOWEMPTY, 3),
++        (r"^(?:aaa){2,4}(?:é)?k", unicode, 14),
++        (r"^(?:🙂)?(?:aaa)?\z", unicode, 5),
++        (r"^a(?:é)?(?:é)?\z", unicode, 4),
++        (r"\A(?:🙂){0,3}(?:é){0,2}", unicode, 9),
++        (r"\Aq(?:🙂){2,4}(?:🙂){0,2}\b", unicode, 12),
++    ] {
++        check_generated(&Rule {
++            expr,
++            flags,
++            ext: Ext {
++                min_offset: offset,
++                max_offset: Some(offset),
++                ..Ext::default()
++            },
++            ordered: false,
++        });
++    }
++}

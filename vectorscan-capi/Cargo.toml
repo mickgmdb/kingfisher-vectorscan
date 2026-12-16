@@ -1,0 +1,21 @@
+[package]
+name = "vectorscan-capi"
+description = "Vectorscan C ABI for the pure Rust engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+vectorscan = { version = "0.1.4", path = "../vectorscan" }
+libc = "0.2"
+
+[features]
+chimera = ["vectorscan/chimera"]
+# Only the original test harness links private C++ allocator symbols.
+internal-tests = []

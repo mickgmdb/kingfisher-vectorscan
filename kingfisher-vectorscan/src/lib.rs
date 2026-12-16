@@ -1,20 +1,34 @@
-//! Vectorscan is a fork of [Hyperscan](https://github.com/Intel/hyperscan) that supports additional platforms.
-//! To understand how to use this library, it may be helpful to look at the [documentation for the Hyperscan C bindings](https://intel.github.io/hyperscan/dev-reference/).
+//! Kingfisher compatibility API for the pure Rust Vectorscan engine.
+//! The optional native feature exposes the original implementation at the
+//! crate root for comparison with the Rust backend in `rust`.
 
-mod error;
+#[cfg(not(any(feature = "native", feature = "rust")))]
+compile_error!("Enable the native or rust feature.");
+
+#[cfg(feature = "native")]
 mod native;
+#[cfg(feature = "native")]
 mod wrapper;
 
-pub use error::{AsResult, Error, HyperscanErrorCode};
+/// Rust port. Available alongside the native backend for differential testing.
+#[cfg(feature = "rust")]
+pub use vectorscan as rust;
+
+#[cfg(feature = "native")]
 pub use native::*;
-pub use wrapper::{Flag, Pattern, ScanMode, Scratch};
+#[cfg(all(feature = "rust", not(feature = "native")))]
+pub use rust::*;
+pub use vectorscan::{AsResult, Error, HyperscanErrorCode};
+pub use vectorscan::{Flag, Pattern, Scan, ScanMode};
+#[cfg(feature = "native")]
+pub use wrapper::Scratch;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     // Windows links an externally installed library instead of the vendored build.
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(all(feature = "native", not(target_os = "windows")))]
     #[test]
     fn vendored_runtime_version() {
         assert_eq!(version().split_whitespace().next(), Some("5.4.13"));
@@ -25,9 +39,16 @@ mod tests {
         );
     }
 
+    #[cfg(not(feature = "native"))]
+    #[test]
+    fn rust_runtime_version() {
+        assert!(version().starts_with("vectorscan-rust "));
+        assert_eq!(rust::VECTORSCAN_VERSION, "5.4.13");
+    }
+
     #[test]
     fn unsupported_character_class_operations_are_rejected() {
-        // Exercise the 5.4.13 grammar through the checked-in Ragel output.
+        // Exercise the 5.4.13 grammar on each backend.
         for expression in [b"[a[b]c]".as_slice(), b"[a-z&&[^aeiou]]"] {
             let pattern = Pattern::new(expression.to_vec(), Flag::default(), None);
             assert!(BlockDatabase::new(vec![pattern]).is_err());
@@ -37,11 +58,44 @@ mod tests {
     }
 
     #[test]
+    fn streaming_horizons_validate_mode_and_report_start() {
+        let patterns = vec![Pattern::new(b"ab+c".to_vec(), Flag::SOM_LEFTMOST, Some(7))];
+        for mode in [
+            ScanMode::BLOCK,
+            ScanMode::VECTORED,
+            ScanMode::STREAM,
+            ScanMode::STREAM | ScanMode::BLOCK,
+            ScanMode::STREAM | ScanMode::SOM_SMALL | ScanMode::SOM_LARGE,
+        ] {
+            assert!(StreamingDatabase::with_mode(patterns.clone(), mode).is_err());
+        }
+        for horizon in [
+            ScanMode::SOM_SMALL,
+            ScanMode::SOM_MEDIUM,
+            ScanMode::SOM_LARGE,
+        ] {
+            let db =
+                StreamingDatabase::with_mode(patterns.clone(), ScanMode::STREAM | horizon).unwrap();
+            let scanner = db.create_scanner().unwrap();
+            let mut stream = scanner.open_stream().unwrap();
+            let mut hits = Vec::new();
+            for piece in [b"xxab".as_slice(), b"bc"] {
+                stream
+                    .scan(piece, |id, from, to, _| {
+                        hits.push((id, from, to));
+                        Scan::Continue
+                    })
+                    .unwrap();
+            }
+            stream.close(|_, _, _, _| panic!()).unwrap();
+            assert_eq!(hits, [(7, 2, 6)]);
+        }
+    }
+
+    #[test]
     fn block_scanning_basic() -> Result<(), Error> {
         let patterns = vec![Pattern::new(b"hello".to_vec(), Flag::default(), None)];
         let db = BlockDatabase::new(patterns)?;
-        let mut scanner = BlockScanner::new(&db)?;
-
         let test_basic = |scanner: &mut BlockScanner| -> Result<(), Error> {
             let mut matches = Vec::new();
             scanner.scan(b"hello hello", |id: u32, from: u64, to: u64, flags: u32| {
@@ -52,13 +106,17 @@ mod tests {
             Ok(())
         };
 
-        test_basic(&mut scanner)?;
-
-        // Check simple use of cloning
-        let mut scanner2 = scanner.clone();
-        drop(scanner);
+        // The clone remains usable after the original scanner goes out of scope.
+        let mut scanner2 = {
+            let mut scanner = BlockScanner::new(&db)?;
+            test_basic(&mut scanner)?;
+            scanner.clone()
+        };
         test_basic(&mut scanner2)?;
 
+        #[cfg(not(feature = "native"))]
+        assert!(db.size()? <= 1000);
+        #[cfg(feature = "native")]
         assert_eq!(db.size()?, 1000); // N.B. this value may change if the vectorscan code changes
 
         Ok(())
@@ -68,8 +126,6 @@ mod tests {
     fn stream_scanning_basic() -> Result<(), Error> {
         let patterns = vec![Pattern::new(b"hello".to_vec(), Flag::default(), None)];
         let db = StreamingDatabase::new(patterns)?;
-        let mut scanner = StreamingScanner::new(&db)?;
-
         let test_basic = |scanner: &mut StreamingScanner| -> Result<(), Error> {
             let mut scanner = scanner.open_stream()?;
 
@@ -95,17 +151,25 @@ mod tests {
             })?;
             assert_eq!(matches.as_slice(), expected);
 
+            #[cfg(not(feature = "native"))]
+            {
+                assert!(db.size()? <= 1000);
+                assert!(db.stream_size()? <= 22);
+            }
+            #[cfg(feature = "native")]
             assert_eq!(db.size()?, 1000); // N.B. this value may change if the vectorscan code changes
+            #[cfg(feature = "native")]
             assert_eq!(db.stream_size()?, 22); // N.B. this value may change if the vectorscan code changes
 
             Ok(())
         };
 
-        test_basic(&mut scanner)?;
-
-        // Check simple use of cloning
-        let mut scanner2 = scanner.clone();
-        drop(scanner);
+        // The clone remains usable after the original scanner goes out of scope.
+        let mut scanner2 = {
+            let mut scanner = StreamingScanner::new(&db)?;
+            test_basic(&mut scanner)?;
+            scanner.clone()
+        };
         test_basic(&mut scanner2)?;
 
         Ok(())
@@ -114,9 +178,39 @@ mod tests {
     #[should_panic]
     #[test]
     fn empty_database() {
-        let _db = wrapper::Database::new(vec![], ScanMode::BLOCK).unwrap();
+        let _db = BlockDatabase::new(vec![]).unwrap();
     }
 
+    #[cfg(not(feature = "native"))]
+    #[test]
+    fn clone_database() -> Result<(), Error> {
+        let db = BlockDatabase::new(vec![Pattern::new(b"hello".to_vec(), Flag::default(), None)])?;
+        let copies: Vec<_> = (0..100).map(|_| db.clone()).collect();
+        drop(db);
+        for db in copies {
+            let mut hits = vec![];
+            db.create_scanner()?.scan(b"hello", |_, _, to, _| {
+                hits.push(to);
+                Scan::Continue
+            })?;
+            assert_eq!(hits, [5]);
+        }
+        Ok(())
+    }
+
+    #[cfg(not(feature = "native"))]
+    #[test]
+    fn database_size() -> Result<(), Error> {
+        let db = BlockDatabase::new(vec![Pattern::new(b"hello".to_vec(), Flag::default(), None)])?;
+        let size = db.size()?;
+        assert!((1..=1000).contains(&size));
+        let archive = db.serialize()?;
+        assert_eq!(CompiledDatabase::deserialize(&archive)?.size(), size);
+        assert_eq!(BlockDatabase::deserialize(&archive)?.size()?, size);
+        Ok(())
+    }
+
+    #[cfg(feature = "native")]
     #[test]
     fn clone_database() -> Result<(), Error> {
         let patterns = vec![Pattern::new(b"hello".to_vec(), Flag::default(), None)];
@@ -127,6 +221,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "native")]
     #[test]
     fn database_size() -> Result<(), Error> {
         let patterns = vec![Pattern::new(b"hello".to_vec(), Flag::default(), None)];
@@ -154,11 +249,20 @@ mod tests {
             Pattern::new(b"hello.*world".to_vec(), Flag::default(), None),
         ];
 
+        #[cfg(feature = "native")]
         let db = wrapper::Database::new(patterns, ScanMode::STREAM)?;
+        #[cfg(not(feature = "native"))]
+        let db = StreamingDatabase::new(patterns)?;
         let db_size = db.size()?;
+        #[cfg(not(feature = "native"))]
+        assert!((1..=5432).contains(&db_size));
+        #[cfg(feature = "native")]
         assert_eq!(db_size, 5432); // N.B. this value may change if the vectorscan code changes
 
         let stream_size = db.stream_size()?;
+        #[cfg(not(feature = "native"))]
+        assert!((1..=39).contains(&stream_size));
+        #[cfg(feature = "native")]
         assert_eq!(stream_size, 39); // N.B. this value may change if the vectorscan code changes
 
         Ok(())

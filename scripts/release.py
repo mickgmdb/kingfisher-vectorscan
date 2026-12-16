@@ -11,22 +11,24 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
-PACKAGES = ("kingfisher-vectorscan-sys", "kingfisher-vectorscan")
+PACKAGES = ("vectorscan", "vectorscan-capi", "kingfisher-vectorscan-sys", "kingfisher-vectorscan")
 
 
 def release_version(tag):
-    versions = []
+    with (ROOT / "Cargo.toml").open("rb") as source:
+        version = tomllib.load(source)["workspace"]["package"]["version"]
     for package in PACKAGES:
         with (ROOT / package / "Cargo.toml").open("rb") as source:
             manifest = tomllib.load(source)
         assert manifest["package"]["name"] == package
-        versions.append(manifest["package"]["version"])
-        if package == "kingfisher-vectorscan":
-            assert manifest["dependencies"][PACKAGES[0]]["version"] == versions[0]
-    assert len(set(versions)) == 1, "Both crates must have the same version"
+        assert manifest["package"]["version"] in (version, {"workspace": True})
+        for name, spec in manifest["dependencies"].items():
+            if name in PACKAGES:
+                assert spec["version"] == version
+                assert PACKAGES.index(name) < PACKAGES.index(package)
     assert re.fullmatch(r"v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?", tag), "Expected vX.Y.Z tag"
-    assert tag == f"v{versions[0]}", "Tag must match both crate versions"
-    return versions[0]
+    assert tag == f"v{version}", "Tag must match all crate versions"
+    return version
 
 
 def published(package, version):
@@ -64,7 +66,7 @@ def main():
     changes = subprocess.check_output(["git", "diff", "HEAD", "--name-only"], cwd=ROOT, text=True).splitlines()
     assert set(changes) <= {"kingfisher-vectorscan-sys/prebuilt-manifest.txt"}, "Unexpected release checkout changes"
     from native import TARGETS
-    lines = (ROOT / PACKAGES[0] / "prebuilt-manifest.txt").read_text().splitlines()
+    lines = (ROOT / "kingfisher-vectorscan-sys" / "prebuilt-manifest.txt").read_text().splitlines()
     entries = [line.split() for line in lines if line and not line.startswith("#")]
     assert len(entries) == len(TARGETS) and all(len(row) == 3 and row[0] == version for row in entries)
     assert {row[1] for row in entries} == set(TARGETS), "Missing release targets"

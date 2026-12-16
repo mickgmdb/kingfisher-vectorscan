@@ -172,16 +172,18 @@ pub struct hs_compile_error {
 }
 #[test]
 fn bindgen_test_layout_hs_compile_error() {
+    // The checked-in bindings serve both ILP32 and LP64 targets.
+    const PTR: usize = ::std::mem::size_of::<*mut ::std::os::raw::c_char>();
     const UNINIT: ::std::mem::MaybeUninit<hs_compile_error> = ::std::mem::MaybeUninit::uninit();
     let ptr = UNINIT.as_ptr();
     assert_eq!(
         ::std::mem::size_of::<hs_compile_error>(),
-        16usize,
+        2 * PTR,
         concat!("Size of: ", stringify!(hs_compile_error))
     );
     assert_eq!(
         ::std::mem::align_of::<hs_compile_error>(),
-        8usize,
+        PTR,
         concat!("Alignment of ", stringify!(hs_compile_error))
     );
     assert_eq!(
@@ -191,7 +193,7 @@ fn bindgen_test_layout_hs_compile_error() {
     );
     assert_eq!(
         unsafe { ::std::ptr::addr_of!((*ptr).expression) as usize - ptr as usize },
-        8usize,
+        PTR,
         concat!("Offset of field: ", stringify!(hs_compile_error), "::", stringify!(expression))
     );
 }
@@ -212,16 +214,18 @@ pub struct hs_platform_info {
 }
 #[test]
 fn bindgen_test_layout_hs_platform_info() {
+    // i686 SysV aligns unsigned long long to four bytes.
+    const ALIGN: usize = ::std::mem::align_of::<::std::os::raw::c_ulonglong>();
     const UNINIT: ::std::mem::MaybeUninit<hs_platform_info> = ::std::mem::MaybeUninit::uninit();
     let ptr = UNINIT.as_ptr();
     assert_eq!(
         ::std::mem::size_of::<hs_platform_info>(),
-        32usize,
+        ALIGN + 24,
         concat!("Size of: ", stringify!(hs_platform_info))
     );
     assert_eq!(
         ::std::mem::align_of::<hs_platform_info>(),
-        8usize,
+        ALIGN,
         concat!("Alignment of ", stringify!(hs_platform_info))
     );
     assert_eq!(
@@ -231,7 +235,7 @@ fn bindgen_test_layout_hs_platform_info() {
     );
     assert_eq!(
         unsafe { ::std::ptr::addr_of!((*ptr).cpu_features) as usize - ptr as usize },
-        8usize,
+        ALIGN,
         concat!(
             "Offset of field: ",
             stringify!(hs_platform_info),
@@ -241,12 +245,12 @@ fn bindgen_test_layout_hs_platform_info() {
     );
     assert_eq!(
         unsafe { ::std::ptr::addr_of!((*ptr).reserved1) as usize - ptr as usize },
-        16usize,
+        ALIGN + 8,
         concat!("Offset of field: ", stringify!(hs_platform_info), "::", stringify!(reserved1))
     );
     assert_eq!(
         unsafe { ::std::ptr::addr_of!((*ptr).reserved2) as usize - ptr as usize },
-        24usize,
+        ALIGN + 16,
         concat!("Offset of field: ", stringify!(hs_platform_info), "::", stringify!(reserved2))
     );
 }
@@ -347,7 +351,7 @@ fn bindgen_test_layout_hs_expr_ext() {
     );
     assert_eq!(
         ::std::mem::align_of::<hs_expr_ext>(),
-        8usize,
+        ::std::mem::align_of::<::std::os::raw::c_ulonglong>(),
         concat!("Alignment of ", stringify!(hs_expr_ext))
     );
     assert_eq!(
@@ -489,7 +493,7 @@ pub struct hs_scratch {
 }
 #[doc = " A Hyperscan scratch space."]
 pub type hs_scratch_t = hs_scratch;
-#[doc = " Definition of the match event callback function type.\n\n A callback function matching the defined type must be provided by the\n application calling the @ref hs_scan(), @ref hs_scan_vector() or @ref\n hs_scan_stream() functions (or other streaming calls which can produce\n matches).\n\n This callback function will be invoked whenever a match is located in the\n target data during the execution of a scan. The details of the match are\n passed in as parameters to the callback function, and the callback function\n should return a value indicating whether or not matching should continue on\n the target data. If no callbacks are desired from a scan call, NULL may be\n provided in order to suppress match production.\n\n This callback function should not attempt to call Hyperscan API functions on\n the same stream nor should it attempt to reuse the scratch space allocated\n for the API calls that caused it to be triggered. Making another call to the\n Hyperscan library with completely independent parameters should work (for\n example, scanning a different database in a new stream and with new scratch\n space), but reusing data structures like stream state and/or scratch space\n will produce undefined behavior.\n\n @param id\n      The ID number of the expression that matched. If the expression was a\n      single expression compiled with @ref hs_compile(), this value will be\n      zero.\n\n @param from\n      - If a start of match flag is enabled for the current pattern, this\n        argument will be set to the start of match for the pattern assuming\n        that that start of match value lies within the current 'start of match\n        horizon' chosen by one of the SOM_HORIZON mode flags.\n\n      - If the start of match value lies outside this horizon (possible only\n        when the SOM_HORIZON value is not @ref HS_MODE_SOM_HORIZON_LARGE),\n        the @p from value will be set to @ref HS_OFFSET_PAST_HORIZON.\n\n      - This argument will be set to zero if the Start of Match flag is not\n        enabled for the given pattern.\n\n @param to\n      The offset after the last byte that matches the expression.\n\n @param flags\n      This is provided for future use and is unused at present.\n\n @param context\n      The pointer supplied by the user to the @ref hs_scan(), @ref\n      hs_scan_vector() or @ref hs_scan_stream() function.\n\n @return\n      Non-zero if the matching should cease, else zero. If scanning is\n      performed in streaming mode and a non-zero value is returned, any\n      subsequent calls to @ref hs_scan_stream() for that stream will\n      immediately return with @ref HS_SCAN_TERMINATED."]
+#[doc = " Definition of the match event callback function type.\n\n A callback function matching the defined type must be provided by the\n application calling the @ref hs_scan(), @ref hs_scan_vector() or @ref\n hs_scan_stream() functions (or other streaming calls which can produce\n matches).\n\n This callback function will be invoked whenever a match is located in the\n target data during the execution of a scan. The details of the match are\n passed in as parameters to the callback function, and the callback function\n should return a value indicating whether or not matching should continue on\n the target data. If no callbacks are desired from a scan call, NULL may be\n provided in order to suppress match production.\n\n This callback function should not attempt to call Hyperscan API functions on\n the same stream nor should it attempt to reuse the scratch space allocated\n for the API calls that caused it to be triggered. Making another call to the\n Hyperscan library with completely independent parameters should work (for\n example, scanning a different database in a new stream and with new scratch\n space), but reusing data structures like stream state and/or scratch space\n will produce undefined behavior.\n\n @param id\n      The ID number of the expression that matched. If the expression was a\n      single expression compiled with @ref hs_compile(), this value will be\n      zero.\n\n @param from\n  - If a start of match flag is enabled for the current pattern, this\n        argument will be set to the start of match for the pattern assuming\n        that that start of match value lies within the current 'start of match\n        horizon' chosen by one of the SOM_HORIZON mode flags.\n\n  - If the start of match value lies outside this horizon (possible only\n        when the SOM_HORIZON value is not @ref HS_MODE_SOM_HORIZON_LARGE),\n        the @p from value will be set to @ref HS_OFFSET_PAST_HORIZON.\n\n  - This argument will be set to zero if the Start of Match flag is not\n        enabled for the given pattern.\n\n @param to\n      The offset after the last byte that matches the expression.\n\n @param flags\n      This is provided for future use and is unused at present.\n\n @param context\n      The pointer supplied by the user to the @ref hs_scan(), @ref\n      hs_scan_vector() or @ref hs_scan_stream() function.\n\n @return\n      Non-zero if the matching should cease, else zero. If scanning is\n      performed in streaming mode and a non-zero value is returned, any\n      subsequent calls to @ref hs_scan_stream() for that stream will\n      immediately return with @ref HS_SCAN_TERMINATED."]
 pub type match_event_handler = ::std::option::Option<
     unsafe extern "C" fn(
         id: ::std::os::raw::c_uint,

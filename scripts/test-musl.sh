@@ -15,9 +15,10 @@ python3 scripts/native.py manifest
 # CC remains available to locate the target's static C++ runtime.
 export VECTORSCAN_PREBUILT_DIR=/src/native-archives VECTORSCAN_OFFLINE=1
 export CXX=vectorscan-cxx-must-not-run CMAKE=vectorscan-cmake-must-not-run
-cargo test --workspace --all-targets
-cargo run -p kingfisher-vectorscan --example scan
-cargo package -p kingfisher-vectorscan-sys --allow-dirty
+cargo test --workspace --all-targets --features native
+cargo run -p kingfisher-vectorscan --features native --example scan
+python3 scripts/check_memory.py
+cargo package --workspace --allow-dirty
 binary="$CARGO_TARGET_DIR/$NATIVE_TARGET/debug/examples/scan"
 if readelf -l "$binary" | grep -q INTERP || readelf -d "$binary" | grep -q NEEDED; then
     echo 'musl example unexpectedly requires a dynamic loader or shared library' >&2

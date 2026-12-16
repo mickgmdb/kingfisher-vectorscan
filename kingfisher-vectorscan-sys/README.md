@@ -1,7 +1,13 @@
 # `kingfisher-vectorscan-sys`
 
 
-## Overview
+The checked-in raw bindings link to `vectorscan-capi` by default. Use the
+standalone `vectorscan` crate for a safe Rust API. The optional `native`
+feature selects the original library. With all features disabled the caller
+supplies the C symbols. See the [port log](../PORT_PROGRESS.md) for limits.
+
+## Native backend and older releases
+
 This crate implements minimal Rust bindings to the [Vectorscan](https://github.com/Vectorcamp/vectorscan) fork of [Hyperscan](https://github.com/intel/hyperscan), the high-performance regular expression engine.
 Published releases starting with 0.1.1 use checksum-verified GitHub release archives
 for macOS x64/ARM64, Linux GNU x64/ARM64, Windows GNU x64, and Windows LLVM ARM64.
@@ -44,17 +50,26 @@ See the [repository build guide](https://github.com/micksmix/kingfisher-vectorsc
 and [Windows guide](https://github.com/micksmix/kingfisher-vectorscan/blob/main/WINDOWS.md).
 
 
-## Use from Cargo.toml
+## Select the backend in Cargo.toml
+
+Version 0.1.4 uses the Rust engine by default. Once published, this
+dependency will build without CMake, Boost or a C++ compiler.
 
 ```toml
 [dependencies]
-kingfisher-vectorscan-sys = "0.1.3"
+kingfisher-vectorscan-sys = "0.1.4"
 ```
 
-Run `cargo build --release`. On the supported targets above, this automatically
-fetches and links Vectorscan without compiling its C/C++ source locally. Your Rust
-code and the bindings still compile normally. Prefer the high-level
-`kingfisher-vectorscan` crate unless you need raw FFI.
+To use a native archive instead, enable `native` explicitly.
+
+```toml
+[dependencies]
+kingfisher-vectorscan-sys = { version = "0.1.4", default-features = false, features = ["native"] }
+```
+
+With this feature, `cargo build --release` fetches and links Vectorscan on
+the supported targets above. Prefer the high-level `kingfisher-vectorscan`
+crate unless you need raw FFI.
 
 ## Dependencies for source builds
 
@@ -62,7 +77,7 @@ To build the bundled library yourself, change the dependency to:
 
 ```toml
 [dependencies]
-kingfisher-vectorscan-sys = { version = "0.1.3", features = ["build-from-source"] }
+kingfisher-vectorscan-sys = { version = "0.1.4", default-features = false, features = ["build-from-source"] }
 ```
 
 Install the following dependencies and run `cargo build --release`. MSVC source

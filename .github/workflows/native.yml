@@ -99,9 +99,10 @@ jobs:
           else
             export VECTORSCAN_PREBUILT_DIR="$PWD/native-archives"
           fi
-          cargo test --workspace --all-targets
-          cargo run -p kingfisher-vectorscan --example scan
-          cargo package -p kingfisher-vectorscan-sys --allow-dirty
+          cargo test --workspace --all-targets --features native
+          cargo run -p kingfisher-vectorscan --features native --example scan
+          python3 scripts/check_memory.py
+          cargo package --workspace --allow-dirty
       - name: Verify Windows Cargo source fallback
         if: runner.os == 'Windows'
         env:

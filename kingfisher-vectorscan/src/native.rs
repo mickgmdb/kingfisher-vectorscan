@@ -3,7 +3,7 @@ use kingfisher_vectorscan_sys as hs;
 use std::ffi::{c_int, c_uint, c_ulonglong, c_void, CStr};
 use std::mem::MaybeUninit;
 
-use super::{wrapper, AsResult, Error, HyperscanErrorCode, Pattern, ScanMode};
+use super::{wrapper, AsResult, Error, HyperscanErrorCode, Pattern, Scan, ScanMode};
 
 /// Return the Vectorscan/Hyperscan runtime version string.
 pub fn version() -> String {
@@ -12,18 +12,6 @@ pub fn version() -> String {
             .to_string_lossy()
             .into_owned()
     }
-}
-
-// -------------------------------------------------------------------------------------------------
-// Scan Callback
-// -------------------------------------------------------------------------------------------------
-
-/// The result returned by a scan callback
-///
-/// This is also called a "match event handler" in the Vectorscan C API documentation.
-pub enum Scan {
-    Continue,
-    Terminate,
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -77,6 +65,11 @@ pub struct BlockScanner<'db> {
 }
 
 impl<'db> BlockScanner<'db> {
+    /// Current per-worker scan state in bytes, excluding the database.
+    pub fn scratch_size(&self) -> Result<usize, Error> {
+        self.scratch.size()
+    }
+
     /// Create a new scanner with the given database
     pub fn new(db: &'db BlockDatabase) -> Result<Self, Error> {
         Ok(Self {
@@ -145,6 +138,20 @@ impl StreamingDatabase {
         Ok(Self { inner })
     }
 
+    /// Compile a streaming database with an optional start-of-match horizon.
+    /// For example, pass `ScanMode::STREAM | ScanMode::SOM_LARGE` when
+    /// using `Flag::SOM_LEFTMOST` to retain full start offsets.
+    pub fn with_mode(patterns: Vec<Pattern>, mode: ScanMode) -> Result<Self, Error> {
+        if !mode.contains(ScanMode::STREAM) {
+            return Err(Error::HyperscanCompile(
+                "Expected a streaming mode.".into(),
+                -1,
+            ));
+        }
+        let inner = wrapper::Database::new(patterns, mode)?;
+        Ok(Self { inner })
+    }
+
     /// Create a new scanner from this database
     pub fn create_scanner(&self) -> Result<StreamingScanner<'_>, Error> {
         StreamingScanner::new(self)
@@ -201,6 +208,11 @@ pub struct StreamScanner<'ss> {
 }
 
 impl<'db> StreamingScanner<'db> {
+    /// Per-worker scratch bytes, excluding the database and open streams.
+    pub fn scratch_size(&self) -> Result<usize, Error> {
+        self.scratch.size()
+    }
+
     /// Create a new scanner with the given database
     pub fn new(db: &'db StreamingDatabase) -> Result<Self, Error> {
         Ok(Self {

@@ -1,12 +1,13 @@
 # Releases and crates.io publishing
 
-The repository contains two independently publishable crates in one workspace:
-`kingfisher-vectorscan-sys` (native library and FFI), followed by
-`kingfisher-vectorscan` (ergonomic Rust API). Keep their versions synchronized.
+Check registry name availability and publisher permissions for all four crates
+before tagging. Publish in dependency order, with matching versions and path
+dependency requirements. The order is `vectorscan`, `vectorscan-capi`,
+`kingfisher-vectorscan-sys`, then `kingfisher-vectorscan`. The optional
+`native` backend retains the original archive pipeline.
 
-The fork preserves bradlarsen/vectorscan-rs v0.0.6 history and explicit NOTICE
-attribution. Local `origin` uses the personal SSH alias
-`git@githubmg:micksmix/kingfisher-vectorscan.git`; public URLs use github.com.
+This fork preserves the history of bradlarsen/vectorscan-rs v0.0.6.
+Include the [attribution notices](NOTICE) in release packages.
 
 ## Native archive pipeline (0.1.1+)
 
@@ -20,8 +21,11 @@ They deliberately do not redistribute toolchain C++ runtimes.
 
 Every archive is tested through the Rust APIs and `cargo package`, with an invalid
 CMake/C++ compiler path and offline mode, so a source fallback fails the job.
-Regular CI continues to exercise source builds and the native suite. Tests use
-Rust 1.96.0; the inherited 1.73 minimum remains unverified.
+Regular CI continues to exercise source builds and the native suite. CI uses
+Rust 1.96.0 and tests the pure Rust workspace on its minimum version, 1.89.0.
+Check the native build
+and development dependencies separately, as some of their latest releases
+require a newer compiler.
 
 The tag-triggered publishing job downloads the ten tested artifacts, creates a
 GitHub release, embeds their SHA-256 hashes in
@@ -63,7 +67,7 @@ Local archive testing, from the repository root:
 ```sh
 python3 scripts/native.py build --target aarch64-apple-darwin
 python3 scripts/native.py manifest
-VECTORSCAN_PREBUILT_DIR="$PWD/native-archives" VECTORSCAN_OFFLINE=1 cargo test --workspace --all-targets
+VECTORSCAN_PREBUILT_DIR="$PWD/native-archives" VECTORSCAN_OFFLINE=1 cargo test --workspace --all-targets --features native
 ```
 
 Choose your actual native Rust target. Restore the empty manifest after local
@@ -75,22 +79,22 @@ release pipeline populates it for publication. Python 3.11+ is preferred; Ubuntu
 
 1. Sign into crates.io with the intended crate-owning account and verify its email.
 2. Create a short-lived token named `kingfisher-vectorscan-bootstrap` with scopes
-   **publish-new** and **publish-update**. Restrict its crate pattern to
-   `kingfisher-vectorscan*`. No change-owners, yank, or trusted-publishing scope
+   **publish-new** and **publish-update**. Restrict its crate permissions to
+   the four package names above. No change-owners, yank, or trusted-publishing scope
    is needed for this workflow.
 3. In this GitHub repository, create an Actions environment named **crates-io**
    and store the token there as **CARGO_REGISTRY_TOKEN** (a repository Actions
    secret with that name also works). Do not commit or paste the token into chat.
-4. Create/push tag **v0.1.0** at the reviewed commit to trigger **Publish crates**.
+4. Create and push the matching **vX.Y.Z** tag at the reviewed commit to trigger **Publish crates**.
    Tag-triggered runs use the bootstrap secret while it exists, and use OIDC
    after the secret is removed. Manual runs can select the tag and check
-   **bootstrap**. The workflow requires a tag matching both package versions,
-   reruns CI, packages/verifies, and publishes the sys crate first.
-5. After both crates exist, configure Trusted Publishing below and revoke the
+   **bootstrap**. The workflow requires a tag matching all package versions,
+   reruns CI, packages/verifies, and publishes the Rust engine first.
+5. After all four crates exist, configure Trusted Publishing below and revoke the
    bootstrap token and delete the GitHub Actions secret.
 
 A normal branch push never publishes. The workflow skips versions already present
-on crates.io so a partial two-crate release can be retried. It fails on registry
+on crates.io so a partial release can be retried. It fails on registry
 errors and yanked versions; it does not overwrite or modify published versions.
 
 ## Subsequent releases (Trusted Publishing)
@@ -108,7 +112,7 @@ The workflow requests short-lived OIDC credentials with
 `rust-lang/crates-io-auth-action`. There is no API-token secret needed in this mode.
 See https://crates.io/docs/trusted-publishing for current registry requirements.
 
-Update both package versions, the high-level sys dependency version, workspace
+Update all package versions, local dependency versions, workspace
 version, and changelog together. Push the matching `vX.Y.Z` tag to trigger the workflow, or manually dispatch
 it against that tag with **bootstrap** unchecked. Creating a GitHub release
 for an already pushed tag does not trigger a second publication.
@@ -119,34 +123,38 @@ crate's registry dependency can be verified. Cargo publish waits for indexing;
 the helper also checks registry confirmation. No credentials are stored locally
 by these scripts.
 
-## Kingfisher cutover
+## Kingfisher integration
 
-Kingfisher remains unchanged until cutover, so fresh clones,
-packaging, and Windows builds still have their current source and notices.
-
-For a local integration trial, replace **both** `vectorscan-rs = "0.0.6"`
-entries in Kingfisher's root Cargo.toml (workspace dependencies and direct
-dependencies) with:
+For a checkout using the published Kingfisher crates, test the engine and
+the raw bindings together. These workspace patches select the Rust backend
+by default.
 
 ```toml
-vectorscan-rs = { package = "kingfisher-vectorscan", version = "0.1.0", path = "../kingfisher-vectorscan/kingfisher-vectorscan" }
+[patch.crates-io]
+kingfisher-vectorscan = { path = "../kingfisher-vectorscan/kingfisher-vectorscan" }
+kingfisher-vectorscan-sys = { path = "../kingfisher-vectorscan/kingfisher-vectorscan-sys" }
 ```
 
-Remove the two old vectorscan entries from `[patch.crates-io]`. The Rust import
-name remains `vectorscan_rs`; no consumer API changes are required. Regenerate
-Cargo.lock and test the rule crate, scanner crate, and application.
+For an older consumer importing `vectorscan_rs`, alias the dependency in
+each dependency table that declares it.
 
-After publication, remove the local `path` attribute. Before deleting
-`vendor/vectorscan-rs`, complete these dependent changes together:
+```toml
+vectorscan-rs = { package = "kingfisher-vectorscan", path = "../kingfisher-vectorscan/kingfisher-vectorscan" }
+```
 
-- Keep a copy of this fork's NOTICE in Kingfisher and update the Cargo.toml
-  deb/RPM asset paths and Makefile notice-copy path.
-- Move the native source acquisition/build responsibility in both Windows
-  Makefile targets to a pinned archive from this repository (or a separately
-  installed native library). Those targets currently read native sources from
-  the old vendor tree. Do not silently drop the Windows native build step.
-- Update third-party notices and any vendor-path documentation, regenerate
-  Cargo.lock, and run the affected tests on Windows x64 and ARM64 as well as
-  macOS/Linux.
+Confirm the new resolution with `cargo tree -e features`. The `native`
+feature anywhere on the resolved Kingfisher wrapper selects native execution.
+Keep engine versions in cache keys and rebuild database caches from the
+pattern sources when switching. The Rust serialized format is distinct.
 
-The local dependency trial alone does not complete the Windows/packaging cutover.
+Run `python3 scripts/kingfisher.py --extra` from this repository to test
+isolated copies of the core, rules and scanner crates in the local Cargo
+cache. Add `--compare-native` and set `HYPERSCAN_ROOT` to the installed native
+prefix for comparison. Consult [PORT_PROGRESS.md](PORT_PROGRESS.md) for the
+tested versions, comparison results and remaining behavioral differences.
+
+Before removing a native vendor tree in Kingfisher itself, check packaging
+targets and Windows build recipes for references to it. Keep the attribution
+and license notices in the distribution. Any builds explicitly enabling
+`native` still require the native libraries. Check the final application
+packages on Windows x64 and ARM64, macOS and Linux.

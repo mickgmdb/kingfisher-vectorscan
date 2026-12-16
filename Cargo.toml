@@ -1,16 +1,17 @@
 [workspace]
-members = ["kingfisher-vectorscan", "kingfisher-vectorscan-sys"]
+default-members = ["vectorscan", "vectorscan-capi", "kingfisher-vectorscan"]
+members = ["vectorscan", "vectorscan-capi", "kingfisher-vectorscan", "kingfisher-vectorscan-sys"]
 resolver = "2"
 
 [workspace.package]
 
 version = "0.1.4"
 
-license = "Apache-2.0 OR MIT"
+license = "(Apache-2.0 OR MIT) AND BSD-3-Clause"
 authors = ["Brad Larsen <brad@bradfordlarsen.com>"]
 
 edition = "2021"
-rust-version = "1.73"
+rust-version = "1.89"
 
 repository = "https://github.com/micksmix/kingfisher-vectorscan"
 

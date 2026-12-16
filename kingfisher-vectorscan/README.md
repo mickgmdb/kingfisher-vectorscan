@@ -1,23 +1,85 @@
-# `kingfisher-vectorscan`
+# kingfisher-vectorscan
 
-## Overview
-This crate exposes a more ergonomic Rust interface on top of the native bindings to [Vectorscan](https://github.com/Vectorcamp/vectorscan) that are exposed in the [`kingfisher-vectorscan-sys`](../kingfisher-vectorscan-sys) crate.
-The sys crate supplies Vectorscan 5.4.13. From release 0.1.1 onward, published
-crates use verified prebuilt native archives on supported macOS, Linux GNU, and
-Windows GNU/LLVM targets. Version 0.1.3 adds MSVC x64/ARM64 archives and clang-cl
-source builds. Prepared 0.1.4 archives use the VS 2022 / MSVC 14.44 STL/CRT baseline
-without disabling engine/SIMD optimizations; existing 0.1.3 ARM64 assets need 14.51.
-Archive code generation is independently pinned to clang-cl 22.1.3 to preserve
-ARM64 throughput while targeting those older Microsoft libraries.
-Enable `build-from-source` to compile the bundled source.
-See the [build guide](https://github.com/micksmix/kingfisher-vectorscan#build-requirements-and-portability)
-for target runtime requirements and offline/external-library overrides.
-
-## Use from Cargo.toml
+The compatibility API uses the standalone [Rust engine](../vectorscan) by
+default. Both the high-level wrapper and the raw sys bindings build without
+a Vectorscan installation, CMake, Boost or a C++ runtime.
 
 ```toml
 [dependencies]
-kingfisher-vectorscan = "0.1.3"
+kingfisher-vectorscan = { path = "../kingfisher-vectorscan/kingfisher-vectorscan" }
+```
+
+Enable `native` to compare with the original engine. Cargo combines features
+across dependencies. With both backends selected the crate root uses the
+original library and the pure Rust API remains in `kingfisher_vectorscan::rust`.
+See the [port log](../PORT_PROGRESS.md) for the platform and test matrix.
+
+### How scanning works
+
+- The parser translates a subset of Vectorscan syntax through `regex-syntax`.
+  The Rust port compiles and executes the matchers.
+- Fixed-width block expressions can use Rose literal triggers and confirmation
+  checks. Noodle, Teddy and FDR search literal sets. Shufti and Truffle check
+  byte classes. The SIMD paths use Rust intrinsics on x86-64 and AArch64,
+  with scalar implementations for other targets.
+- Variable-width expressions and streams use a LimEx position automaton.
+  Large block sets can use mandatory literal groups and a bounded per-scanner
+  McClellan transition cache. A change in the enabled expressions invalidates
+  the cache. First scans of varied inputs can be substantially slower than
+  repeated scans. Stream state carries across chunks and `close` flushes
+  pending end assertions.
+
+### Compatibility limits
+
+This is a port of selected Vectorscan 5.4.13 algorithms. The companion
+`vectorscan-capi` crate implements the C ABI. Some syntax, optimizations
+and bytecode formats still differ from native. Rust snapshots contain
+checksummed expressions, flags and IDs. Eligible multi-expression LimEx
+block databases store scan tables in version 2. Eligible streaming
+databases use version 3 for trigger groups and precomputed transitions.
+Version 1 snapshots remain readable and recompile on load. Rebuild native caches from the
+original patterns when switching engines and key them by `version()`.
+Reported sizes estimate Rust storage and differ from native layouts.
+
+The Rust engine reports overlapping match ends. When multiple IDs match the
+same input, callback order can differ, including which hit terminates a scan
+early. Some Unicode properties, prefilter reductions, and compile diagnostics
+differ. Confirm `PREFILTER` candidates with the original rule. Unsupported
+expressions return a compilation error with the expression index when known.
+The Rust engine has no fallback to native code. The input limits are 8 million patterns and 16,000 bytes per expression.
+Graph and memory limits can reject smaller sets.
+
+### Test from a checkout
+
+```sh
+cargo test -p kingfisher-vectorscan --no-default-features --features rust --all-targets
+cargo test -p kingfisher-vectorscan --features native --test differential
+cargo run --release -p kingfisher-vectorscan --features native --example throughput -- 1000
+cargo run --release -p kingfisher-vectorscan --no-default-features --features rust --example throughput -- 1000
+```
+
+The comparison tests and the first benchmark use native Vectorscan. The
+benchmark has 128 fixed-width expressions sharing a literal prefix. Also
+compare representative mixed rules and first-scan latency before switching.
+
+To measure fixed class repeats, run the stream benchmark for each backend.
+The last argument sets the measurement duration in milliseconds per case.
+The native run also compares callbacks with Rust. The benchmark covers
+256- and 2,048-byte repeats, four write sizes and four input distributions.
+
+```sh
+cargo run --release -p kingfisher-vectorscan --no-default-features --features rust --example stream_sets -- fixed 150
+cargo run --release -p kingfisher-vectorscan --no-default-features --features native --example stream_sets -- fixed 150
+```
+
+## Legacy native-only releases
+
+Pin the exact legacy version if your application requires 0.1.3. Cargo
+also accepts 0.1.4 for `"0.1.3"`, which can switch the default backend to Rust.
+
+```toml
+[dependencies]
+kingfisher-vectorscan = "=0.1.3"
 ```
 
 Run `cargo build --release`. On supported targets, Cargo downloads and verifies
@@ -38,7 +100,7 @@ GNU extensions. GNU/LLVM libraries are not MSVC-compatible. See the
 
 ```toml
 [dependencies]
-kingfisher-vectorscan = { version = "0.1.3", features = ["build-from-source"] }
+kingfisher-vectorscan = { version = "0.1.4", features = ["build-from-source"] }
 ```
 
 Install a C/C++ compiler, CMake, Make or Ninja, and Boost headers, then run
@@ -55,7 +117,7 @@ This crate was adapted from the [pyperscan](https://github.com/vlaci/pyperscan) 
 
 
 ## License
-This project is licensed under either of
+The original Rust bindings are licensed under either of
 
 - [Apache License, Version 2.0](https://www.apache.org/licenses/LICENSE-2.0)
   ([LICENSE-APACHE](LICENSE-APACHE))
@@ -63,7 +125,8 @@ This project is licensed under either of
 - [MIT License](https://opensource.org/licenses/MIT)
   ([LICENSE-MIT](LICENSE-MIT))
 
-at your option.
+at your option. The Vectorscan code adapted into the Rust engine carries the
+[BSD-3-Clause terms](LICENSE-VECTORSCAN). See [NOTICE](NOTICE) for provenance.
 
 
 ## Contributing

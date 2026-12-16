@@ -79,7 +79,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Scan::Continue
             })?;
             scans += 1;
-            if scans % 16 == 0 && start.elapsed() >= Duration::from_millis(milliseconds) {
+            if scans.is_multiple_of(16) && start.elapsed() >= Duration::from_millis(milliseconds) {
                 break;
             }
         }

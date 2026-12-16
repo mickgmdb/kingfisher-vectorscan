@@ -30,11 +30,13 @@ try {
     $env:VECTORSCAN_OFFLINE = '1'
     $env:CXX = 'vectorscan-cxx-must-not-run'
     $env:CMAKE = 'vectorscan-cmake-must-not-run'
-    & cargo test --workspace --all-targets
+    & cargo test --workspace --all-targets --features native
     if ($LASTEXITCODE -ne 0) { throw 'MSVC prebuilt Rust tests failed' }
-    & cargo run -p kingfisher-vectorscan --example scan
+    & cargo run -p kingfisher-vectorscan --features native --example scan
     if ($LASTEXITCODE -ne 0) { throw 'MSVC prebuilt consumer example failed' }
-    & cargo package -p kingfisher-vectorscan-sys --allow-dirty
+    & python scripts/check_memory.py
+    if ($LASTEXITCODE -ne 0) { throw 'MSVC memory example comparison failed' }
+    & cargo package --workspace --allow-dirty
     if ($LASTEXITCODE -ne 0) { throw 'MSVC sys crate package verification failed' }
     $env:CXX = $env:CC
     Remove-Item Env:CMAKE

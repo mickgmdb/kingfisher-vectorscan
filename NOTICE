@@ -1,6 +1,7 @@
 Fork provenance
 ===============
-This distribution, kingfisher-vectorscan / kingfisher-vectorscan-sys, is maintained at:
+The vectorscan, vectorscan-capi, kingfisher-vectorscan and
+kingfisher-vectorscan-sys packages are maintained at:
     https://github.com/micksmix/kingfisher-vectorscan
 
 It is a modified fork of Bradford Larsen's vectorscan-rs v0.0.6:
@@ -14,6 +15,10 @@ The initial fork incorporates the vendored implementation from Kingfisher:
 
 Changes include Vectorscan 5.4.13, database serialization/cache APIs,
 Windows native-library linkage, musl build fixes, and renamed Rust packages.
+The Rust engine in vectorscan/src/rust and ABI in vectorscan-capi include ports and
+adaptations of Vectorscan 5.4.13 parser, compiler and runtime code. The
+corresponding Intel Corporation, VectorCamp PC and Arm Limited notices and
+BSD-3-Clause terms are provided in the source files and LICENSE-VECTORSCAN.
 Original copyright and license notices follow unchanged.
 
 --------------------------------------------------------------------------------

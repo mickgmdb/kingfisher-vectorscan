@@ -1,5 +1,112 @@
 # Local preparation checks
 
+## Rust port validation
+
+Snapshot 220 compares the Rust engine against Vectorscan 5.4.13.
+The [port log](PORT_PROGRESS.md) records the target matrix, open work
+and the checks for each build. See the [Kingfisher SDK measurements](vectorscan/PERFORMANCE.md#kingfisher-sdk)
+for the timing and memory results.
+
+All [22 tested configurations](PORT_PROGRESS.md#platform-matrix) passed
+the public release and Chimera suites linked to the Rust implementation.
+Eleven ran 2,998 public cases each and eleven ran 4,150 each. Every
+configuration ran all 262 Chimera cases. These are repeated executions
+of the same suites on different targets. Emulation checks correctness
+and provides limited evidence about native-machine throughput.
+
+On macOS ARM64 the release workspace passed 504 tests with the Rust
+engine and optional Chimera, 683 with the native comparison enabled,
+and three doctests. Both configurations passed Clippy. Rust 1.89
+also passed the 504 tests on ARM64 and 453 engine tests under Rosetta.
+All four local packages passed offline build verification.
+
+The [internal fixture inventory](vectorscan/INTERNAL_TESTS.md) covers
+14,162 release cases, 227 additional debug cases and 132 conditional
+replays on macOS ARM64. Some cases use adapters or translated assertions.
+The inventory measures fixture coverage. It cannot establish equivalence
+of the two implementations.
+
+Kingfisher at `e80d4d56` passed 727 offline tests on each backend, using
+temporary builds with the local crates. Both compiled 606 rules and
+returned the same 588 callbacks and 357 findings across 621 examples
+from 83 rules, including order, first results and cache round trips.
+The backends produced distinct cache keys. The test excludes network
+validation and does not change the Kingfisher checkout.
+
+Broader ordering tests on the same Rust sources gave identical match
+multisets over 115,514 synthetic scans and 8,239,114 callbacks. There
+were 205 scans with different order, including 148 where stopping
+after a chosen number of callbacks changed the returned sequence.
+The first callback agreed in the panels that checked it. A separate
+1,582-scan corpus built from the SDK examples had 220 order differences
+across 83,751 callbacks. Applications that stop on a match should test
+their actual input order and termination policy.
+
+The sections below describe earlier builds. Use `--features native`
+for comparisons on the current tree.
+
+## Pre-extraction experimental Rust engine, 2026-12-13
+
+Local release builds used Rust 1.99.0 on Apple Silicon. Native comparisons
+used the installed static Vectorscan 5.4.13 via `HYPERSCAN_ROOT`. The Rust-only
+build used deliberately missing native tool paths and offline mode. Its
+throughput executable linked only libSystem on macOS. Cargo verified the
+Rust-only package archive.
+
+- 41 Rust-only tests passed on ARM64 and emulated x86-64 macOS. The x86-64
+  GNU Linux target passed `cargo check`. Windows and native x86-64 execution
+  remain unverified locally.
+- Enabling both features passed 46 unit tests and 13 differential tests.
+  The latter compare native and Rust callbacks, including overlapping ends,
+  SOM, UTF-8 splits, empty matches, stream close, logical combinations,
+  early termination and shared IDs. Run them with
+  `cargo test -p kingfisher-vectorscan --features rust --test differential`.
+- A separate local comparison used the generated YAML from the cached
+  `kingfisher-rules` 4.0.1 package. All 606 default expressions compiled
+  together with default flags and IDs assigned by sorted rule ID. The
+  621 positive and negative examples from 83 rules produced the same 588
+  callbacks after sorting by ID and byte offsets. Callback order differed
+  for 78 inputs. This tested candidate detection only. Full Kingfisher
+  confirmation, cancellation order and production corpora remain unverified.
+
+### Throughput
+
+Medians of three alternating runs of the existing `throughput` example
+with a 700 ms measurement window, in MiB/s. The benchmark uses 128
+fixed-width expressions sharing a literal prefix and repeatedly scans
+the same 8 MiB buffer. Each engine produced 0, 119 and 239,675 events
+per scan respectively.
+
+| Scenario | Native 5.4.13 | Rust |
+| --- | ---: | ---: |
+| No matches | 1,092 | 11,151 |
+| Sparse | 1,077 | 11,068 |
+| Dense | 388 | 1,532 |
+
+```sh
+cargo run --release -p kingfisher-vectorscan --example throughput -- 700
+cargo run --release -p kingfisher-vectorscan --no-default-features --features rust --example throughput -- 700
+```
+
+The shared-prefix benchmark favors the literal and fixed-width paths.
+A separate exploratory run used all 606 expressions on several no-match
+buffers. The first column for each engine measures one scan after switching
+inputs. The second measures repeated scans of the same input for 200 ms.
+The same scanners were reused across inputs. These are single-run observations
+in MiB/s and are sensitive to cache contents and text distribution.
+
+| Input | Native first | Native repeated | Rust first | Rust repeated |
+| --- | ---: | ---: | ---: | ---: |
+| 1,199 synthetic HTTP log lines | 348 | 381 | 385 | 890 |
+| 100,000 pseudorandom printable ASCII bytes | 344 | 527 | 8 | 303 |
+| Rust source files from this checkout during development | 569 | 1,234 | 30 | 424 |
+
+The mixed program took about 34 ms to compile in Rust and 3.74 s in
+Vectorscan. Its estimated Rust tables and stored patterns occupied 8.4 MB
+versus a 3.2 MB native database. Scanner memory is additional. Profiling
+first scans and transition-cache churn on diverse inputs remains important
+before changing the default backend.
+
 ## VS 2022 archive baseline, 2026-11-01
 
 Prepared version: **0.1.4**, not published. Environment: VMware Fusion Windows

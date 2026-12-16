@@ -2,36 +2,48 @@
 name = "kingfisher-vectorscan"
 description = "Ergonomic bindings to the Vectorscan high-performance regex library"
 readme = "README.md"
+# Runs against the original corpora in the sibling source checkout.
+exclude = ["tests/hscollider.rs"]
 
 version = "0.1.4"
 authors = ["Brad Larsen <brad@bradfordlarsen.com>"]
 edition = "2021"
-rust-version = "1.73"
-license = "Apache-2.0 OR MIT"
+rust-version.workspace = true
+license.workspace = true
 repository = "https://github.com/micksmix/kingfisher-vectorscan"
-keywords = ["ffi", "bindings", "text", "regex"]
-categories = ["api-bindings", "parsing", "text-processing"]
+keywords.workspace = true
+categories.workspace = true
 
 [features]
-build-from-source = ["kingfisher-vectorscan-sys/build-from-source"]
+default = ["rust"]
+native = ["dep:kingfisher-vectorscan-sys", "kingfisher-vectorscan-sys/native", "dep:foreign-types", "dep:libc"]
+rust = []
+build-from-source = ["native", "kingfisher-vectorscan-sys/build-from-source"]
 # Specialize the build of Vectorscan to use available SIMD instructions on the build system's CPU.
 # This will result in binary that is not portable to other CPUs.
-simd_specialization = ["kingfisher-vectorscan-sys/simd_specialization"]
+simd_specialization = ["native", "kingfisher-vectorscan-sys/simd_specialization"]
 
 # Specialize the build of Vectorscan for the microarchitecture of the build system's CPU.
 # This will result in binary that is not portable to other CPUs.
-cpu_native = ["kingfisher-vectorscan-sys/cpu_native"]
+cpu_native = ["native", "kingfisher-vectorscan-sys/cpu_native"]
 
 # Enable all features that can improve speed but break binary portability.
 fast_nonportable = ["cpu_native", "simd_specialization"]
 
 # This feature causes the Vectorscan unit test suite to be built and run at
 # crate build time.
-unit_hyperscan = ["kingfisher-vectorscan-sys/unit_hyperscan"]
+unit_hyperscan = ["native", "kingfisher-vectorscan-sys/unit_hyperscan"]
 
 [dependencies]
-bitflags = "2.0"
-foreign-types = "0.5"
-libc = "0.2"
-thiserror = "1.0"
-kingfisher-vectorscan-sys = { version = "0.1.4", path = "../kingfisher-vectorscan-sys" }
+vectorscan = { version = "0.1.4", path = "../vectorscan" }
+foreign-types = { version = "0.5", optional = true }
+libc = { version = "0.2", optional = true }
+kingfisher-vectorscan-sys = { version = "0.1.4", optional = true, default-features = false, path = "../kingfisher-vectorscan-sys" }
+
+[[example]]
+name = "small"
+required-features = ["native", "rust"]
+
+[[example]]
+name = "bank_sizes"
+required-features = ["rust"]

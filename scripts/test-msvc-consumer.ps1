@@ -36,11 +36,11 @@ try {
         & cargo generate-lockfile
         if ($LASTEXITCODE -ne 0) { throw 'MSVC baseline archive consumer lockfile generation failed' }
     }
-    & cargo test --locked --workspace --all-targets
+    & cargo test --locked --workspace --all-targets --features native
     if ($LASTEXITCODE -ne 0) { throw 'MSVC baseline archive consumer tests failed' }
-    & cargo run --locked -p kingfisher-vectorscan --example scan
+    & cargo run --locked -p kingfisher-vectorscan --features native --example scan
     if ($LASTEXITCODE -ne 0) { throw 'MSVC baseline archive consumer example failed' }
-    & cargo build --locked --release -p kingfisher-vectorscan --example throughput
+    & cargo build --locked --release -p kingfisher-vectorscan --features native --example throughput
     if ($LASTEXITCODE -ne 0) { throw 'MSVC baseline archive optimized consumer failed' }
 } finally {
     $env:CARGO_TARGET_DIR = $originalTarget

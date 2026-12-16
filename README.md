@@ -1,50 +1,45 @@
-# kingfisher-vectorscan
+# Vectorscan in Rust
 
-General-purpose Rust bindings maintained for Kingfisher, built on [Vectorscan](https://github.com/Vectorcamp/vectorscan),
-a high-performance regular expression engine derived from Hyperscan.
+This workspace ports [Vectorscan 5.4.13](https://github.com/Vectorcamp/vectorscan)
+to Rust. It grew out of the Kingfisher fork of [vectorscan-rs](https://github.com/bradlarsen/vectorscan-rs).
+See [NOTICE](NOTICE) for attribution. The default engine builds with Cargo.
+It requires no CMake, Boost, native archive, or C++ runtime.
 
-This is a modified fork of [Bradford Larsen's vectorscan-rs v0.0.6](https://github.com/bradlarsen/vectorscan-rs/releases/tag/v0.0.6),
-extracted from Kingfisher's vendored implementation. It has no Kingfisher dependency
-and can be used in any Rust application that needs block or streaming regex matching.
-See [NOTICE](NOTICE) for attribution and exact source commits.
+| Package | Purpose |
+| --- | --- |
+| [vectorscan](vectorscan) | Standalone Rust pattern compiler and scanners |
+| [vectorscan-capi](vectorscan-capi) | Static and shared libraries exporting the C API |
+| [kingfisher-vectorscan](kingfisher-vectorscan) | Existing Kingfisher API and optional native comparison |
+| [kingfisher-vectorscan-sys](kingfisher-vectorscan-sys) | Raw Rust bindings using the Rust C ABI by default |
 
-One repository contains two crates, preparing **0.1.4** (not yet published):
+**Port in progress.** See [PORT_PROGRESS.md](PORT_PROGRESS.md) for what is
+verified, the platform matrix, benchmarks, and remaining work. Rust and
+native caches use distinct formats. The Rust loader can import some 5.4.13
+literal sets and standalone Sheng, McSheng and McClellan DFAs with simple reports. Retain original
+patterns for other databases.
+Rust can reload compiled tables for eligible block and streaming
+databases. It also reads source-only snapshots. See [snapshot measurements](vectorscan/PERFORMANCE.md#block-database-snapshots).
+Match order can differ, including the first callback to stop a scan.
 
-- [`kingfisher-vectorscan`](kingfisher-vectorscan): ergonomic bindings, block and streaming scanners,
-  and block database serialization/deserialization.
-- [`kingfisher-vectorscan-sys`](kingfisher-vectorscan-sys): raw FFI bindings and native build support,
-  including vendored Vectorscan 5.4.13.
-
-Crates.io:
-[kingfisher-vectorscan](https://crates.io/crates/kingfisher-vectorscan/0.1.3) and
-[kingfisher-vectorscan-sys](https://crates.io/crates/kingfisher-vectorscan-sys/0.1.3).
+**Kingfisher adoption.** Keep native Vectorscan as the production default
+while evaluating the Rust backend in a separate build. The offline SDK
+tests and example results agree, and Rust uses less peak memory on the
+measured hosts. Warm scans of matching inputs can take longer on x64.
+See the [SDK measurements](vectorscan/PERFORMANCE.md#kingfisher-sdk)
+and [compatibility checks](VALIDATION.md#rust-port-validation).
 
 ## Usage
 
+Use a checkout path for the Rust port. Select one dependency in your project.
+
 ```toml
 [dependencies]
-kingfisher-vectorscan = "0.1.3"
+vectorscan = { path = "../kingfisher-vectorscan/vectorscan" }
+# For existing Kingfisher imports
+kingfisher-vectorscan = { path = "../kingfisher-vectorscan/kingfisher-vectorscan" }
 ```
 
-Then run `cargo build --release` in your project. On the supported targets below,
-Cargo automatically downloads and links the native Vectorscan archive: you do
-**not** have to build Vectorscan locally or install CMake and Boost. Cargo still
-compiles your Rust application and the Rust bindings; this is not a precompiled
-Rust crate. The target linker/SDK and C++ runtime libraries remain necessary.
-
-**Windows MSVC ABI support:** release 0.1.3 adds x64/ARM64 archives and
-source builds using LLVM clang-cl with Microsoft's SDK/STL. `cl.exe` does not
-support the engine's GNU language extensions. Existing GNU/LLVM-MinGW targets
-remain supported and use distinct libraries. See [Windows setup](WINDOWS.md).
-
-The prepared **0.1.4** MSVC archives target **Visual Studio 2022 / MSVC 14.44**
-STL/CRT libraries, rather than the latest runner installation. They retain the
-existing optimized engine/SIMD settings and are tested with both VS 2022 and
-VS 2026 consumers. No STL-vectorization disabling workaround is used.
-Archive code generation uses independently pinned **clang-cl 22.1.3**: this keeps
-ARM64 scan performance while retaining the older Microsoft link/runtime baseline.
-Published 0.1.3 ARM64 archives remain immutable and need the newer 14.51 STL;
-use a matching toolset or a source build until the baseline-compatible release is published.
+The same example works with `use vectorscan::...` in the standalone crate.
 
 ```rust
 use kingfisher_vectorscan::{BlockDatabase, BlockScanner, Flag, Pattern, Scan};
@@ -66,10 +61,28 @@ Run the same example with `cargo run -p kingfisher-vectorscan --example scan`.
 Existing users can retain `vectorscan_rs` imports by aliasing the package:
 
 ```toml
-vectorscan-rs = { package = "kingfisher-vectorscan", version = "0.1.3" }
+vectorscan-rs = { package = "kingfisher-vectorscan", path = "../kingfisher-vectorscan/kingfisher-vectorscan" }
 ```
 
+See the [standalone API examples](vectorscan/README.md) for vectored data,
+multiple open streams, memory accounting and optional Chimera support.
+[Building the C library](vectorscan-capi/README.md) covers the upstream
+headers, allocators and checkpoint format.
+
 ## Build requirements and portability
+
+The default Rust engine needs Rust and a target linker. To compare with
+the original implementation run
+`cargo test -p kingfisher-vectorscan --features native --test differential`.
+Cargo unifies features. When `native` is enabled the Kingfisher crate root
+uses that backend and the Rust API remains under `kingfisher_vectorscan::rust`
+with default features enabled.
+
+### Optional native backend
+
+The following archive, C++ and source build instructions apply to `native`
+and older native-only releases. An installed library can be selected with
+`HYPERSCAN_ROOT` when this feature is enabled.
 
 Starting with release 0.1.1, published crates use prebuilt static
 Vectorscan archives from the matching GitHub release on these targets:
@@ -161,20 +174,24 @@ Ubuntu. The optional sys-crate `gen` feature additionally needs libclang.
 
 Default builds disable optional SIMD specialization. `cpu_native`,
 `simd_specialization`, and `fast_nonportable` may produce binaries that only run
-on CPUs compatible with the build machine. Database serialization is also tied
-to native library and CPU compatibility; it is not a portable interchange format.
+on CPUs compatible with the build machine. Native database serialization
+also depends on library and CPU compatibility. The [Rust loader](vectorscan/README.md)
+can import a subset of little-endian 5.4.13 literal databases. Keep the
+original rules for recompilation and use separate cache keys for each backend.
 Both this fork and upstream declare `links = "hs"`, so Cargo cannot include their
 sys crates together in one dependency graph.
 
-The inherited manifest declares Rust 1.73; that minimum has not been revalidated
-for this fork's current dependency resolution. Local verification uses Rust 1.96.
+The workspace requires Rust 1.89 or later. This lets portable x86-64
+builds include AVX-512BW search kernels using stable Rust intrinsics.
+The scanner checks CPU support at runtime and uses AVX2, SSE or scalar
+code where appropriate. The pure Rust engine needs no C or C++ toolchain.
 
 ## Development and release preparation
 
 ```sh
 cargo test --workspace --all-targets
 cargo test -p kingfisher-vectorscan --doc
-cargo package -p kingfisher-vectorscan-sys --allow-dirty
+cargo package --workspace --allow-dirty
 ```
 
 See [RELEASING.md](RELEASING.md) for publication order, GitHub fork setup, and
@@ -189,5 +206,5 @@ the same compiler, corpus, host and archive ABI; emulated x64 is not native x64 
 ## License
 
 Rust bindings: [Apache-2.0](LICENSE-APACHE) OR [MIT](LICENSE-MIT).
-Bundled native Vectorscan: [BSD-3-Clause](LICENSE-VECTORSCAN), with additional
-third-party notices in [NOTICE](NOTICE). Both crate archives include these notices.
+Bundled native Vectorscan and its Rust ports use [BSD-3-Clause](LICENSE-VECTORSCAN), with additional
+third-party notices in [NOTICE](NOTICE). All four crate archives include these notices.
