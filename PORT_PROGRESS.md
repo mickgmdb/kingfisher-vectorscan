@@ -77,20 +77,23 @@ and 357 findings agreed, including order, first results and cache reloads.
 See the [CLI comparison](vectorscan/PERFORMANCE.md#round-233--kingfisher-cli-on-macos-arm64)
 for the end-to-end results.
 
-Three compatibility differences remain important for applications.
+Three compatibility differences from Round 233 were investigated:
 
-1. On input `ab`, use two `SINGLEMATCH` expressions with ID 1, `ab` and
-   `a\B`, with `QUIET` on the second. Add `zzz` with ID 2 and
-   `SOM_LEFTMOST`. Native reported ID 1 at offset 2 and Rust missed it.
-   Moving `QUIET` to the first expression produced an extra Rust callback.
-2. With multiline expressions `\b[^\n]*k024\s*\b$` and `A.*abc$` on
-   `Aabc\n`, Rust reported the second match again at stream close.
-   The strict diagnostic below found 248 extra callbacks in 2,678 scans.
-3. Across 115,514 synthetic scans, match multisets agreed but 205 scans
-   differed in order and 148 had different early-stop sequences. A larger
-   workload derived from the SDK examples had 220 reordered scans out of
-   1,582. Check ordered tuples and termination prefixes in addition to
-   the final match set.
+1. **Resolved in Round 235:** On input `ab`, two `SINGLEMATCH` expressions
+   with ID 1 (`ab` and `a\B`, with `QUIET` on either) plus `zzz` with ID 2
+   and `SOM_LEFTMOST` now match native Vectorscan 5.4.13. `report/ordering.rs`
+   now clears `quiet` when merging `SINGLEMATCH` alias flags, and
+   `differential::singlematch_quiet_aliases_with_som_leftmost` covers both
+   orders.
+2. **Remaining:** With multiline expressions `\b[^\n]*k024\s*\b$` and
+   `A.*abc$` on `Aabc\n`, Rust still reports the second match again at
+   stream close. The strict diagnostic below found 248 extra callbacks in
+   2,678 scans.
+3. **Remaining:** Across 115,514 synthetic scans, match multisets agreed
+   but 205 scans differed in order and 148 had different early-stop
+   sequences. A larger workload derived from the SDK examples had 220
+   reordered scans out of 1,582. Check ordered tuples and termination
+   prefixes in addition to the final match set.
 
 Run the strict stream diagnostic with a native 5.4.13 reference. It is
 expected to fail until the duplicate callbacks have been resolved.
@@ -108,3 +111,30 @@ differences and reproduction commands. The compiler, scanners, bindings,
 upstream reference and regression fixtures are unchanged by the
 documentation cleanup. See [RELEASING.md](RELEASING.md) for packaging
 and downstream integration requirements.
+
+### Round 235 · Full review, safety hardening, code-size reduction, and cross-platform performance
+
+A full port review and optimization pass resolved the `QUIET + SINGLEMATCH +
+SOM_LEFTMOST` compatibility bug (item 1 above), hardened Chimera C API
+destructors (`ch_free_database` and `ch_free_scratch` now zero header magic
+before freeing), removed the empty unreferenced `sheng/end.rs` placeholder,
+de-monomorphized `hwlm::Matcher::scan`, `Noodle::scan`, and
+`shufti::Shufti::scan_runs` (`-50.7%` `vectorscan` `.text` size and ~3.1×
+faster release builds), and accelerated hot block/streaming scan paths
+(flat `Vec<u8>` DFA cores, `Subset::flags`, `overrides_small` + direct
+accept-event emission, `eod_cache`, 4-way unrolled anchor bitmap scanning,
+short-buffer `runs::observed`, and `single_eligible: [u64; 2]` while
+preserving 8-byte allocator alignment).
+
+Across native hardware runs on macOS ARM64, Linux x64, Linux ARM64, and
+Windows x64, Rust now beats native Vectorscan 5.4.13 on warm Kingfisher SDK
+scanning, plain-text throughput, database compile/reload latency, cache
+size, and peak process memory on all four platforms. See
+[Round 235 results](vectorscan/PERFORMANCE.md#round-235--cross-platform-kingfisher-sdk-and-corpus-verification)
+for full tables. Note that Linux x64 `examples_first_ms` trailed native by
+2.2% (+0.62 ms) while `reload_ms + examples_first_ms` was 2.23× faster, and
+Windows x64 `block-matches split/first` trailed by 0.75% while `split/warm`
+was faster. All four platforms passed `check_small.py --enforce` (219/219),
+`check_memory.py --enforce` (76/76), `differential` (91/91), and
+`hscollider` (25/25); macOS ARM64, Linux x64, and Linux ARM64 also passed
+`rust-unit.py` (2,998 / 4,150 / 2,998) and `rust-chimera.py` (262/262).

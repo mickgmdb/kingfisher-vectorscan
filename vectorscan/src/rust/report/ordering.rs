@@ -23,21 +23,80 @@ use std::collections::HashMap;
 
 const SMALL_WRITE_PATTERNS: usize = 10_000;
 
+pub(in crate::rust) fn pure_literal_som(hir: &Hir) -> bool {
+    // NG::addLiteral handles pure nonempty literals (uniformly sensitive or
+    // uniformly ASCII-caseless) via smwr->add(literal, id) without poisoning
+    // SmallWriteBuildImpl. Any other SOM_LEFTMOST graph poisons smallwrite.
+    fn classify(hir: &Hir) -> Option<(usize, u8)> {
+        match hir.kind() {
+            HirKind::Literal(l) => {
+                if l.0.is_empty() {
+                    return None;
+                }
+                let alpha = l.0.iter().any(u8::is_ascii_alphabetic);
+                Some((l.0.len(), if alpha { 1 } else { 0 }))
+            }
+            HirKind::Class(Class::Bytes(c)) => {
+                let mut iter = c.iter();
+                let first = iter.next()?;
+                let second = iter.next()?;
+                if iter.next().is_some()
+                    || first.start() != first.end()
+                    || second.start() != second.end()
+                {
+                    return None;
+                }
+                let (a, b) = (first.start(), second.start());
+                (a.is_ascii_alphabetic() && a.eq_ignore_ascii_case(&b) && a != b).then_some((1, 2))
+            }
+            HirKind::Class(Class::Unicode(c)) => {
+                let mut iter = c.iter();
+                let first = iter.next()?;
+                let second = iter.next()?;
+                if iter.next().is_some()
+                    || first.start() != first.end()
+                    || second.start() != second.end()
+                {
+                    return None;
+                }
+                let (a, b) = (first.start(), second.start());
+                (a.is_ascii_alphabetic()
+                    && b.is_ascii_alphabetic()
+                    && (a as u8).eq_ignore_ascii_case(&(b as u8))
+                    && a != b)
+                    .then_some((1, 2))
+            }
+            HirKind::Capture(c) => classify(&c.sub),
+            HirKind::Concat(parts) => {
+                let (mut len, mut mask) = (0usize, 0u8);
+                for part in parts {
+                    let (n, m) = classify(part)?;
+                    len += n;
+                    mask |= m;
+                }
+                (len > 0 && mask != 3).then_some((len, mask))
+            }
+            _ => None,
+        }
+    }
+    classify(hir).is_some()
+}
+
 pub(in crate::rust) fn ordered_aliases(
     patterns: &[Pattern],
     slots: &[usize],
     indices: &mut Vec<usize>,
     hirs: &mut Vec<Hir>,
     block: bool,
+    small_write_allowed: bool,
     mapping: &mut Option<Vec<Index>>,
 ) -> bool {
     if patterns.len() > SMALL_WRITE_PATTERNS
-        || patterns
-            .iter()
-            .any(|p| p.flags.intersects(Flag::COMBINATION | Flag::SOM_LEFTMOST))
+        || patterns.iter().any(|p| p.flags.contains(Flag::COMBINATION))
     {
         return false;
     }
+    let small_write = block && small_write_allowed;
     let mut triggers = HashMap::<usize, Triggers>::new();
     for (i, &slot) in slots.iter().enumerate() {
         if !patterns[i].flags.contains(Flag::SINGLEMATCH) {
@@ -95,9 +154,9 @@ pub(in crate::rust) fn ordered_aliases(
         // A one-byte prefix instead runs through a separate outfix.
         let priority = if shared || triggers[&slots[source]].merged(hir, source, block) {
             SAME_QUEUE
-        } else if block && hir.properties().minimum_len().is_some_and(|n| n >= 2) {
+        } else if small_write && hir.properties().minimum_len().is_some_and(|n| n >= 2) {
             SHORT_WRITE
-        } else if block {
+        } else if small_write {
             SMALL_WRITE
         } else {
             continue;

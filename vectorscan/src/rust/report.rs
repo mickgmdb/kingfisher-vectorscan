@@ -53,7 +53,7 @@ pub(super) use shared::Shared;
 mod class;
 pub(super) use class::{ClassRole, Deferred};
 mod ordering;
-pub(super) use ordering::ordered_aliases;
+pub(super) use ordering::{ordered_aliases, pure_literal_som};
 
 pub(super) fn quiet_aliases(
     patterns: &[Pattern],

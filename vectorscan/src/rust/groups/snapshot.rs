@@ -289,13 +289,19 @@ impl Groups {
             triggers: triggers.into_boxed_slice(),
             consumers: consumers.into_boxed_slice(),
             anchors: anchors.into_boxed_slice(),
+            anchor_table: None,
+            anchor_indices: Box::default(),
+            anchor_always_mask: 0,
+            always_non_anchor: false,
             classes: classes.into_boxed_slice(),
             checks: checks.into_boxed_slice(),
             requirements: requirements.into_boxed_slice(),
+            req_indices: Box::default(),
             gates: gates.into_boxed_slice(),
             always,
             inactive,
         };
+        groups.init_fast_tables();
         if rooted {
             groups.prepare_triggers();
             groups.prepare_suffixes(nfa, stream);

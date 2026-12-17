@@ -111,6 +111,7 @@ impl Plan {
             (Vec::new(), Vec::new())
         };
         Program {
+            single_eligible: [0; 2],
             shared: None,
             checksum: Default::default(),
             binding: None,

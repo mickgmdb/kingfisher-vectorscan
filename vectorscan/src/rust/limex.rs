@@ -404,6 +404,7 @@ pub(super) struct State {
     pending_len: usize,
     final_lf: Option<u32>,
     cache: mcclellan::Cache,
+    pub(super) single_eligible: [u64; 2],
     selection: Option<Selection>,
     saved: Vec<(usize, u64)>,
 }
@@ -824,6 +825,7 @@ impl Limex {
             }
         };
         State {
+            single_eligible: [0; 2],
             mpv: self.mpv.as_deref().map(super::mpv::Mpv::start),
             castle: self.castle.as_ref().map(super::castle::Castle::start),
             run: if matches!(self.run_class.as_deref(), Some(fixed::Run::Class(_))) {
@@ -1327,7 +1329,10 @@ impl Limex {
                     && self.looks & (UTF8_BOUNDARY | REPORT_BACK) == 0
                     && self.fuzzy_replay.is_empty()))
         {
-            if let Some(stopped) = self.determinized::<false>(state, data, eod, &mut report) {
+            let single =
+                u128::from(state.single_eligible[0]) | (u128::from(state.single_eligible[1]) << 64);
+            if let Some(stopped) = self.determinized::<false>(state, data, eod, single, &mut report)
+            {
                 return stopped;
             }
         } else if self.looks & (UNICODE | UTF8_BOUNDARY) == 0 {

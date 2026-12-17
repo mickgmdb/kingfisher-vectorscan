@@ -148,6 +148,7 @@ pub unsafe extern "C" fn ch_free_database(db: *mut ch_database_t) -> i32 {
     status(|| {
         if !db.is_null() {
             check((db as usize).is_multiple_of(8) && (*db).magic == MAGIC)?;
+            (*db).magic = 0;
             ptr::drop_in_place(db);
             Kind::Database.free(db.cast());
         }
@@ -245,6 +246,7 @@ pub unsafe extern "C" fn ch_free_scratch(s: *mut ch_scratch_t) -> i32 {
             if scratch(s)?.busy.swap(true, Ordering::Acquire) {
                 return Err(HS_SCRATCH_IN_USE);
             }
+            (*s).magic = 0;
             Kind::Scratch.free(s.cast());
         }
         Ok(())

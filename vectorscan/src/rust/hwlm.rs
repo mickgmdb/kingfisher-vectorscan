@@ -305,14 +305,20 @@ impl Matcher {
     }
 
     /// Return true as soon as the caller terminates. Ends are exclusive.
+    #[inline]
     pub(super) fn scan(&self, data: &[u8], mut on_match: impl FnMut(usize, usize) -> bool) -> bool {
+        self.scan_dyn(data, &mut on_match)
+    }
+
+    fn scan_dyn(&self, data: &[u8], on_match: &mut dyn FnMut(usize, usize) -> bool) -> bool {
         match &self.filter {
             Filter::Noodle { key } => {
                 let literal = &self.literals[0];
+                let mut report = |id, end| on_match(id, end);
                 if literal.len() == 1 {
-                    noodle::<false, false>(data, literal, *key, &[], &mut on_match)
+                    noodle::<false, false>(data, literal, *key, &[], &mut report)
                 } else {
-                    noodle::<true, false>(data, literal, *key, &[], &mut on_match)
+                    noodle::<true, false>(data, literal, *key, &[], &mut report)
                 }
             }
             Filter::Shared { key } => {

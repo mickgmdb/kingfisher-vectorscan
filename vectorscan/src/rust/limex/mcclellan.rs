@@ -8,16 +8,26 @@
 
 mod eager;
 mod static16;
-use super::{accel::Accel, assertions, bytes, Active, Limex, State, Step, ACCEPT, FINAL_LF};
+use super::{
+    accel::Accel, assertions, bytes, Active, Limex, State, Step, ACCEPT, FINAL_LF, REPORT_BACK,
+    UNICODE, UTF8_BOUNDARY,
+};
 use eager::Eager;
 pub(super) use static16::McClellan16;
 use std::{collections::HashMap, mem::size_of_val};
 
 const UNKNOWN: u16 = u16::MAX;
-// An ordinary row can cache transitions carrying one common report.
-// The destination still fits below the tag, even for the last row.
+// An ordinary row can cache transitions carrying its core report (bit 15)
+// or an override lookup for secondary / multi-event reports (bit 14).
 const ACCEPTING: u16 = 1 << 15;
-const _: () = assert!(ROW_LIMIT < ACCEPTING as usize);
+const OVERRIDE: u16 = 1 << 14;
+const ROW_MASK: u16 = OVERRIDE - 1;
+const NO_CORE: u8 = 128;
+const FLAT_MAX_CELLS: usize = 32_768;
+const EOD_UNKNOWN: u32 = u32::MAX;
+const EOD_NONE: u32 = u32::MAX - 1;
+const EOD_UNCACHEABLE: u32 = u32::MAX - 2;
+const _: () = assert!(ROW_LIMIT <= OVERRIDE as usize);
 // The first row for each possible left context represents an empty NFA
 // subset. Acceleration can resume at any of these rows without hashing.
 const EMPTY_ROWS: usize = 7;
@@ -147,7 +157,7 @@ const SEEDED_WORDS: usize = 12 * SEEDED_COUNT;
 const COMPACT_ROWS: usize = 64;
 const COMPACT_WORDS: usize = 128;
 const COMPACT_WIDE: usize = 8;
-const _: () = assert!(COMPACT_ROWS <= 128);
+const _: () = assert!(COMPACT_ROWS <= 64);
 
 #[derive(Clone, Copy, Debug)]
 struct Wide {
@@ -236,7 +246,9 @@ struct Subset {
     core: u16,
     context: u8,
     live: u16,
-    accepts: Option<bool>,
+    // Bits 0..=1: accepts (0 = None, 1 = Some(false), 2 = Some(true));
+    // bit 2: row has accept overrides.
+    flags: u8,
     offset: u32,
     len: u16,
 }
@@ -299,7 +311,7 @@ impl Subset {
             core: UNKNOWN,
             context,
             live: state.live.len() as u16,
-            accepts: None,
+            flags: 0,
             offset: offset as u32,
             len: (words.len() - offset) as u16,
         }
@@ -352,6 +364,9 @@ pub(super) struct Cache {
     residual: bool,
     compact_block: bool,
     compact: bool,
+    compact_can_grow: bool,
+    compact_overflowed: bool,
+    has_accepting: bool,
     eager: Option<std::sync::Arc<Eager>>,
     base: usize,
     rows: Vec<u32>,
@@ -363,6 +378,15 @@ pub(super) struct Cache {
     subsets: Vec<Subset>,
     index: Index,
     sparse: Vec<u32>,
+    accept_overrides: HashMap<u32, u32, std::hash::BuildHasherDefault<MixHasher>>,
+    overrides_small: Vec<(u32, u32)>,
+    accept_events: Vec<u16>,
+    flat: Vec<u16>,
+    cores: Vec<u8>,
+    eod_cache: Vec<u32>,
+    flat_shift: u8,
+    flat_disabled: bool,
+    expanded_rows: u16,
 }
 
 impl State {
@@ -386,6 +410,11 @@ impl std::hash::Hasher for MixHasher {
         for &b in bytes {
             self.0 = self.0.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ u64::from(b);
         }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = u64::from(i).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     }
 
     #[inline]
@@ -598,10 +627,14 @@ impl Cache {
 
     #[inline]
     fn next(&self, state: usize, col: u8) -> u16 {
+        if !self.flat.is_empty() {
+            return self.flat[(state << self.flat_shift) + col as usize];
+        }
         if self.compact {
             let entry = self.dense[Self::compact_slot(state, col)];
             return if usize::from(entry >> 8) == state {
-                (entry & 255).rotate_right(1)
+                let raw = entry & 255;
+                ((raw & 1) << 15) | ((raw & 2) << 13) | (raw >> 2)
             } else {
                 UNKNOWN
             };
@@ -629,10 +662,15 @@ impl Cache {
     }
 
     fn store(&mut self, state: usize, col: u8, to: u16) {
+        if !self.flat.is_empty() {
+            self.flat[(state << self.flat_shift) + col as usize] = to;
+            return;
+        }
         if self.compact {
-            // Rotate the accepting tag into bit 0 beside the destination.
-            debug_assert!(state < COMPACT_ROWS && usize::from(to & !ACCEPTING) < COMPACT_ROWS);
-            self.dense[Self::compact_slot(state, col)] = ((state as u16) << 8) | to.rotate_left(1);
+            debug_assert!(state < COMPACT_ROWS && usize::from(to & ROW_MASK) < COMPACT_ROWS);
+            let encoded =
+                ((to & ROW_MASK) << 2) | ((to & OVERRIDE) >> 13) | ((to & ACCEPTING) >> 15);
+            self.dense[Self::compact_slot(state, col)] = ((state as u16) << 8) | encoded;
             return;
         }
         let row = &mut self.rows[state];
@@ -648,8 +686,121 @@ impl Cache {
             self.dense.resize(base + self.width, UNKNOWN);
             self.dense[base + (*row >> 16) as usize] = *row as u16;
             *row = EXPANDED | base as u32;
+            self.expanded_rows = self.expanded_rows.saturating_add(1);
+            if self.expanded_rows >= 4
+                && self.subsets.len() <= 4 * usize::from(self.expanded_rows)
+                && !self.flat_disabled
+                && !self.residual
+                && self.base == 0
+                && self.width > 0
+            {
+                let stride = self.width.next_power_of_two();
+                if self.subsets.len().saturating_mul(stride) <= FLAT_MAX_CELLS {
+                    self.promote_flat(stride);
+                    self.flat[(state << self.flat_shift) + col as usize] = to;
+                    return;
+                }
+            }
         }
         self.dense[(*row & !EXPANDED) as usize + col as usize] = to;
+    }
+
+    fn promote_flat(&mut self, stride: usize) {
+        let shift = stride.trailing_zeros() as u8;
+        let rows = self.subsets.len();
+        let mut flat = vec![UNKNOWN; rows << shift];
+        for (id, &row) in self.rows.iter().enumerate() {
+            let base = id << shift;
+            if row & EXPANDED != 0 {
+                let src = (row & !EXPANDED) as usize;
+                flat[base..base + self.width].copy_from_slice(&self.dense[src..src + self.width]);
+            } else if row != u32::from(UNKNOWN) {
+                let c = (row >> 16) as usize;
+                flat[base + c] = row as u16;
+            }
+        }
+        self.cores = self
+            .subsets
+            .iter()
+            .map(|s| if s.core < 128 { s.core as u8 } else { NO_CORE })
+            .collect();
+        self.flat = flat;
+        self.flat_shift = shift;
+        self.rows.clear();
+        self.dense.clear();
+    }
+
+    fn demote_flat(&mut self) {
+        let rows = self.subsets.len();
+        let stride = 1usize << self.flat_shift;
+        self.rows.clear();
+        self.rows.reserve(rows);
+        self.dense.clear();
+        for id in 0..rows {
+            let src = &self.flat[id * stride..id * stride + self.width];
+            let mut single: Option<(usize, u16)> = None;
+            let mut multi = false;
+            for (c, &v) in src.iter().enumerate() {
+                if v != UNKNOWN {
+                    if single.is_some() {
+                        multi = true;
+                        break;
+                    }
+                    single = Some((c, v));
+                }
+            }
+            if multi {
+                let base = self.dense.len();
+                if base + self.width <= TABLE_LIMIT / 2 {
+                    self.dense.extend_from_slice(src);
+                    self.rows.push(EXPANDED | base as u32);
+                } else {
+                    self.rows.push(u32::from(UNKNOWN));
+                }
+            } else if let Some((c, v)) = single {
+                self.rows.push(((c as u32) << 16) | u32::from(v));
+            } else {
+                self.rows.push(u32::from(UNKNOWN));
+            }
+        }
+        self.flat.clear();
+        self.cores.clear();
+        self.flat_disabled = true;
+    }
+
+    #[inline]
+    fn get_override(&self, state: usize, col: u8) -> Option<u32> {
+        let key = ((state as u32) << 8) | u32::from(col);
+        if self.accept_overrides.is_empty() {
+            for &(k, v) in &self.overrides_small {
+                if k == key {
+                    return Some(v);
+                }
+            }
+            None
+        } else {
+            self.accept_overrides.get(&key).copied()
+        }
+    }
+
+    fn set_override(&mut self, state: usize, col: u8, val: u32) {
+        let key = ((state as u32) << 8) | u32::from(col);
+        if self.accept_overrides.is_empty() {
+            for (k, v) in &mut self.overrides_small {
+                if *k == key {
+                    *v = val;
+                    return;
+                }
+            }
+            if self.overrides_small.len() < 16 {
+                self.overrides_small.push((key, val));
+                return;
+            }
+            for (k, v) in self.overrides_small.drain(..) {
+                self.accept_overrides.insert(k, v);
+            }
+        }
+        self.accept_overrides.insert(key, val);
     }
 
     pub(super) fn seeded(large: bool) -> Self {
@@ -675,7 +826,7 @@ impl Cache {
             core: UNKNOWN,
             context: 0,
             live: 0,
-            accepts: None,
+            flags: 0,
             offset: 0,
             len: 0,
         });
@@ -697,11 +848,23 @@ impl Cache {
     }
 
     pub(super) fn heap_bytes(&self) -> usize {
+        let override_bytes = if self.accept_overrides.capacity() == 0 {
+            0
+        } else {
+            (self.accept_overrides.capacity() + 1).next_power_of_two()
+                * (std::mem::size_of::<(u32, u32)>() + 1)
+        };
         bytes(&self.rows)
             + bytes(&self.dense)
             + bytes(&self.subsets)
             + bytes(&self.wide)
             + bytes(&self.sparse)
+            + bytes(&self.flat)
+            + bytes(&self.cores)
+            + bytes(&self.eod_cache)
+            + bytes(&self.overrides_small)
+            + bytes(&self.accept_events)
+            + override_bytes
             + match &self.index {
                 Index::Full(map) => index_bytes(map),
                 Index::Local(entries) => bytes(entries),
@@ -711,12 +874,11 @@ impl Cache {
     // Only preserve small warm tables with accepting arcs. Searching
     // large caches on every block can cost more than a new selection.
     pub(super) fn has_accepting_rows(&self) -> bool {
-        !self.bounded()
-            && self.subsets.len() <= 128
-            && self.subsets.iter().any(|s| s.core != UNKNOWN)
+        !self.bounded() && self.subsets.len() <= 128 && self.has_accepting
     }
 
     pub(super) fn invalidate(&mut self) {
+        self.compact_overflowed = false;
         self.rows.clear();
         self.clear_transitions();
     }
@@ -738,6 +900,15 @@ impl Cache {
         self.dense.clear();
         self.wide.clear();
         self.sparse.clear();
+        self.accept_overrides.clear();
+        self.overrides_small.clear();
+        self.accept_events.clear();
+        self.flat.clear();
+        self.cores.clear();
+        self.eod_cache.clear();
+        self.flat_disabled = false;
+        self.expanded_rows = 0;
+        self.has_accepting = false;
     }
 
     fn initialize(&mut self) {
@@ -787,7 +958,7 @@ impl Cache {
                 core: UNKNOWN,
                 context,
                 live: 0,
-                accepts: None,
+                flags: 0,
                 offset: 0,
                 len: 0,
             });
@@ -813,11 +984,13 @@ impl Cache {
     // the start of the next write.
     fn may_report(&mut self, id: usize, nfa: &Limex) -> bool {
         if id < self.base {
-            return self.eager.as_ref().unwrap().subsets[id].accepts.unwrap();
+            return self.eager.as_ref().unwrap().subsets[id].flags & 3 == 2;
         }
         let subset = &mut self.subsets[id - self.base];
-        if let Some(yes) = subset.accepts {
-            return yes;
+        match subset.flags & 3 {
+            1 => return false,
+            2 => return true,
+            _ => {}
         }
         let accept = |edge: &super::Edge| edge.dest & ACCEPT != 0;
         let yes = nfa.guarded.iter().any(accept)
@@ -832,7 +1005,7 @@ impl Cache {
                 }
                 false
             });
-        subset.accepts = Some(yes);
+        subset.flags = (subset.flags & !3) | if yes { 2 } else { 1 };
         yes
     }
 
@@ -895,9 +1068,10 @@ impl Cache {
         }
         // Reserve room for the uncompressed case before encoding once.
         let max_words = 3 * state.live.len();
-        let flushed = (self.compact
+        let compact_overflow = self.compact
             && (self.subsets.len() >= COMPACT_ROWS
-                || self.sparse.len() + max_words > COMPACT_WORDS))
+                || self.sparse.len() + max_words > COMPACT_WORDS);
+        let flushed = compact_overflow
             || (self.bounded()
                 && (self.subsets.len() >= SEEDED_COUNT
                     || self.sparse.len() + max_words > SEEDED_WORDS))
@@ -905,7 +1079,14 @@ impl Cache {
             || size_of_val(self.dense.as_slice()) >= TABLE_LIMIT
             || self.sparse.len() + max_words > SPARSE_WORD_LIMIT;
         if flushed {
+            let graduate = compact_overflow && self.compact_can_grow;
+            if graduate {
+                self.compact = false;
+            }
             self.initialize();
+            if graduate {
+                self.compact_overflowed = true;
+            }
         }
         // Grow large bounded snapshots in 4 KiB steps. Reserve enough
         // for the full uncompressed subset even for unusually wide graphs.
@@ -930,7 +1111,19 @@ impl Cache {
             self.index.insert(key, id);
         }
         if self.base == 0 && !self.residual && !self.compact {
-            self.rows.push(u32::from(UNKNOWN));
+            if !self.flat.is_empty() {
+                let next_rows = self.subsets.len() + 1;
+                let next_cells = next_rows << self.flat_shift;
+                if next_rows <= ROW_LIMIT && next_cells <= FLAT_MAX_CELLS {
+                    self.flat.resize(next_cells, UNKNOWN);
+                    self.cores.push(NO_CORE);
+                } else {
+                    self.demote_flat();
+                    self.rows.push(u32::from(UNKNOWN));
+                }
+            } else {
+                self.rows.push(u32::from(UNKNOWN));
+            }
         }
         let local = matches!(self.index, Index::Local(_));
         self.subsets.push(Subset {
@@ -951,6 +1144,7 @@ impl Limex {
         state: &mut State,
         data: &[u8],
         eod: bool,
+        single_eligible: u128,
         report: &mut impl FnMut(usize, u64, u64) -> bool,
     ) -> Option<bool> {
         let cache = &mut state.cache;
@@ -965,7 +1159,11 @@ impl Limex {
             cache.residual = RESIDUAL;
             cache.width = alphabet.width;
             cache.eager = alphabet.eager.clone();
+            cache.compact_can_grow = self.words.len() > COMPACT_WORDS / 3
+                && self.reports < 128
+                && state.selection.is_some();
             cache.compact = !RESIDUAL
+                && !cache.compact_overflowed
                 && cache.eager.is_none()
                 && cache.compact_block
                 && (self.words.len() <= COMPACT_WORDS / 3
@@ -977,6 +1175,16 @@ impl Limex {
             cache.initialize();
         }
         debug_assert_eq!(cache.residual, RESIDUAL);
+        let direct_emit = !RESIDUAL
+            && eod
+            && state.previous.is_none()
+            && !self.som
+            && self.looks & REPORT_BACK == 0
+            && !self.direct_ties()
+            && self.fuzzy_replay.is_empty()
+            && !matches!(state.reports.prior, super::selection::Prior::ClassPair(..));
+        let mut claimed = 0u128;
+        let single_mask = if direct_emit { single_eligible } else { 0 };
         // For block fragments eod marks the last fragment for queue
         // ordering. The caller handles final LF and EOD assertions.
         // A final LF has different assertions from an internal LF and
@@ -1012,10 +1220,137 @@ impl Limex {
                     }
                 }
             }
+            if !RESIDUAL && !cache.flat.is_empty() && (claimed != 0 || len - i < 256) {
+                debug_assert!(
+                    cache.flat.len() == cache.subsets.len() << cache.flat_shift
+                        && cache.cores.len() == cache.subsets.len()
+                );
+                let shift = cache.flat_shift as usize;
+                let flat_ptr = cache.flat.as_ptr();
+                let cores_ptr = cache.cores.as_ptr();
+                let col_ptr = columns.as_ptr();
+                let data_ptr = data.as_ptr();
+                let tight_end = if accel.is_some() && len - i >= 128 {
+                    i + 128
+                } else {
+                    len
+                };
+                let claimed_words = [claimed as u64, (claimed >> 64) as u64, 0u64];
+                let mut cur = id;
+                let mut pos = i;
+                let mut broke = UNKNOWN;
+                unsafe {
+                    while pos < tight_end {
+                        let col = *col_ptr.add(*data_ptr.add(pos) as usize) as usize;
+                        let edge = *flat_ptr.add((cur << shift) + col);
+                        if edge < OVERRIDE {
+                            cur = edge as usize;
+                            pos += 1;
+                            continue;
+                        }
+                        let core = *cores_ptr.add(cur) as usize;
+                        let hit = (claimed_words[core >> 6] >> (core & 63)) & 1;
+                        let mask = (ACCEPTING | OVERRIDE) ^ ((hit as u16) << 15);
+                        if (edge & mask) == 0 {
+                            cur = (edge & ROW_MASK) as usize;
+                            pos += 1;
+                            continue;
+                        }
+                        broke = edge;
+                        break;
+                    }
+                }
+                id = cur;
+                i = pos;
+                if i == tight_end {
+                    continue;
+                }
+                if broke != UNKNOWN && (direct_emit || i != 0) {
+                    if broke & OVERRIDE == 0 {
+                        let event = cache.subsets[id].core as usize;
+                        if direct_emit {
+                            let bit = if event < 128 { 1u128 << event } else { 0 };
+                            if claimed & bit == 0 {
+                                claimed |= bit & single_mask;
+                                if report(event, 0, base + i as u64) {
+                                    return Some(true);
+                                }
+                            }
+                        } else {
+                            let offset = base + i as u64;
+                            state.reports.queue(event, 0, offset, false);
+                            if self.direct_ties() {
+                                self.order_first(&mut state.reports, offset, 0);
+                            }
+                            if state.reports.emit(self, None, offset, report) {
+                                return Some(true);
+                            }
+                        }
+                        id = (broke & ROW_MASK) as usize;
+                        i += 1;
+                        continue;
+                    } else if let Some(ov) = cache.get_override(id, columns[data[i] as usize]) {
+                        let offset = base + i as u64;
+                        if ov & (1u32 << 31) == 0 {
+                            let event = ov as usize;
+                            if direct_emit {
+                                let bit = if event < 128 { 1u128 << event } else { 0 };
+                                if claimed & bit == 0 {
+                                    claimed |= bit & single_mask;
+                                    if report(event, 0, offset) {
+                                        return Some(true);
+                                    }
+                                }
+                            } else {
+                                state.reports.queue(event, 0, offset, false);
+                                if self.direct_ties() {
+                                    self.order_first(&mut state.reports, offset, 0);
+                                }
+                                if state.reports.emit(self, None, offset, report) {
+                                    return Some(true);
+                                }
+                            }
+                        } else {
+                            let start = ((ov >> 8) & 0x007f_ffff) as usize;
+                            let count = (ov & 0xff) as usize;
+                            if direct_emit {
+                                for k in start..start + count {
+                                    let event = cache.accept_events[k] as usize;
+                                    let bit = if event < 128 { 1u128 << event } else { 0 };
+                                    if claimed & bit == 0 {
+                                        claimed |= bit & single_mask;
+                                        if report(event, 0, offset) {
+                                            return Some(true);
+                                        }
+                                    }
+                                }
+                            } else {
+                                for k in start..start + count {
+                                    state.reports.queue(
+                                        cache.accept_events[k] as usize,
+                                        0,
+                                        offset,
+                                        false,
+                                    );
+                                }
+                                if self.direct_ties() {
+                                    self.order_first(&mut state.reports, offset, 0);
+                                }
+                                if state.reports.emit(self, None, offset, report) {
+                                    return Some(true);
+                                }
+                            }
+                        }
+                        id = (broke & ROW_MASK) as usize;
+                        i += 1;
+                        continue;
+                    }
+                }
+            }
             let begin = i;
             let mut record = None;
             let mut edge = UNKNOWN;
-            if RESIDUAL || len - i >= 8 || cache.base != 0 {
+            if RESIDUAL || (len - i >= 8 && cache.flat.is_empty()) || cache.base != 0 {
                 let end = (i + 8).min(len);
                 let mut key = Wide::new(&data[i..end], id);
                 let slot = cache.slot(key);
@@ -1024,19 +1359,30 @@ impl Limex {
                 // have already delivered an unguarded endpoint. Run that
                 // transition normally to apply the boundary replay rules.
                 if wide.matches(key)
-                    && (RESIDUAL || wide.event == UNKNOWN || i != 0 || wide.used > 1)
+                    && (RESIDUAL || wide.event == UNKNOWN || direct_emit || i != 0 || wide.used > 1)
                 {
                     i += wide.used as usize;
                     if wide.event != UNKNOWN {
+                        let event = wide.event as usize;
                         let offset = base + i as u64 - 1;
-                        state.reports.queue(wide.event as usize, 0, offset, false);
-                        if RESIDUAL {
-                            state.reports.prior.observe(wide.event as u32);
-                        } else if self.direct_ties() {
-                            self.order_first(&mut state.reports, offset, 0);
-                        }
-                        if state.reports.emit(self, None, offset, report) {
-                            return Some(true);
+                        if direct_emit {
+                            let bit = if event < 128 { 1u128 << event } else { 0 };
+                            if claimed & bit == 0 {
+                                claimed |= bit & single_mask;
+                                if report(event, 0, offset) {
+                                    return Some(true);
+                                }
+                            }
+                        } else {
+                            state.reports.queue(event, 0, offset, false);
+                            if RESIDUAL {
+                                state.reports.prior.observe(wide.event as u32);
+                            } else if self.direct_ties() {
+                                self.order_first(&mut state.reports, offset, 0);
+                            }
+                            if state.reports.emit(self, None, offset, report) {
+                                return Some(true);
+                            }
                         }
                     } else if wide.span == 8
                         && wide.from == wide.to
@@ -1050,7 +1396,7 @@ impl Limex {
                 }
                 while !RESIDUAL && i < end {
                     edge = cache.next(id, columns[data[i] as usize]);
-                    if edge >= ACCEPTING {
+                    if edge >= OVERRIDE {
                         break;
                     }
                     id = edge as usize;
@@ -1066,7 +1412,7 @@ impl Limex {
                 }
             } else {
                 edge = cache.next(id, columns[data[i] as usize]);
-                if edge < ACCEPTING {
+                if edge < OVERRIDE {
                     id = edge as usize;
                     i += 1;
                     continue;
@@ -1075,19 +1421,85 @@ impl Limex {
             // Leave the first byte to the NFA if a preceding probe could
             // have claimed this report. Never learn a silent wide jump
             // across a tagged transition.
-            if edge != UNKNOWN && i != 0 {
-                let event = cache.subsets[id].core;
+            if edge != UNKNOWN && (direct_emit || i != 0) {
                 let offset = base + i as u64;
-                state.reports.queue(event as usize, 0, offset, false);
-                if self.direct_ties() {
-                    self.order_first(&mut state.reports, offset, 0);
+                if edge & OVERRIDE == 0 {
+                    let event = cache.subsets[id].core as usize;
+                    if direct_emit {
+                        let bit = if event < 128 { 1u128 << event } else { 0 };
+                        if claimed & bit == 0 {
+                            claimed |= bit & single_mask;
+                            if report(event, 0, offset) {
+                                return Some(true);
+                            }
+                        }
+                    } else {
+                        state.reports.queue(event, 0, offset, false);
+                        if self.direct_ties() {
+                            self.order_first(&mut state.reports, offset, 0);
+                        }
+                        if state.reports.emit(self, None, offset, report) {
+                            return Some(true);
+                        }
+                    }
+                    id = (edge & ROW_MASK) as usize;
+                    i += 1;
+                    continue;
+                } else if let Some(ov) = cache.get_override(id, columns[data[i] as usize]) {
+                    if ov & (1u32 << 31) == 0 {
+                        let event = ov as usize;
+                        if direct_emit {
+                            let bit = if event < 128 { 1u128 << event } else { 0 };
+                            if claimed & bit == 0 {
+                                claimed |= bit & single_mask;
+                                if report(event, 0, offset) {
+                                    return Some(true);
+                                }
+                            }
+                        } else {
+                            state.reports.queue(event, 0, offset, false);
+                            if self.direct_ties() {
+                                self.order_first(&mut state.reports, offset, 0);
+                            }
+                            if state.reports.emit(self, None, offset, report) {
+                                return Some(true);
+                            }
+                        }
+                    } else {
+                        let start = ((ov >> 8) & 0x007f_ffff) as usize;
+                        let count = (ov & 0xff) as usize;
+                        if direct_emit {
+                            for k in start..start + count {
+                                let event = cache.accept_events[k] as usize;
+                                let bit = if event < 128 { 1u128 << event } else { 0 };
+                                if claimed & bit == 0 {
+                                    claimed |= bit & single_mask;
+                                    if report(event, 0, offset) {
+                                        return Some(true);
+                                    }
+                                }
+                            }
+                        } else {
+                            for k in start..start + count {
+                                state.reports.queue(
+                                    cache.accept_events[k] as usize,
+                                    0,
+                                    offset,
+                                    false,
+                                );
+                            }
+                            if self.direct_ties() {
+                                self.order_first(&mut state.reports, offset, 0);
+                            }
+                            if state.reports.emit(self, None, offset, report) {
+                                return Some(true);
+                            }
+                        }
+                    }
+                    id = (edge & ROW_MASK) as usize;
+                    i += 1;
+                    continue;
                 }
-                if state.reports.emit(self, None, offset, report) {
-                    return Some(true);
-                }
-                id = (edge & !ACCEPTING) as usize;
-                i += 1;
-                continue;
             }
             if materialized != id {
                 cache.restore(id, &mut state.current);
@@ -1102,6 +1514,7 @@ impl Limex {
                 i + 1
             };
             let mut event = UNKNOWN;
+            let mut multi_events: Option<(usize, usize)> = None;
             let emitted = loop {
                 let byte = data[i];
                 let mut delayed = 0;
@@ -1151,13 +1564,56 @@ impl Limex {
                         if key & 1 == 0 && !self.projects_guard(key >> 1) {
                             event = u16::try_from(key >> 1).unwrap_or(UNKNOWN);
                         }
+                    } else if !RESIDUAL
+                        && cache.eager.is_none()
+                        && !self.som
+                        && !self.direct_ties()
+                        && !matches!(state.reports.prior, super::selection::Prior::ClassPair(..))
+                        && state.reports.ready.len() <= 255
+                        && state.reports.ready.iter().all(|&key| {
+                            key & 1 == 0
+                                && !self.projects_guard(key >> 1)
+                                && u16::try_from(key >> 1).is_ok()
+                        })
+                    {
+                        let start = cache.accept_events.len();
+                        let count = state.reports.ready.len();
+                        if start < 0x0080_0000 {
+                            cache
+                                .accept_events
+                                .extend(state.reports.ready.iter().map(|&key| (key >> 1) as u16));
+                            multi_events = Some((start, count));
+                        }
                     }
                     if RESIDUAL {
                         self.order_accepts(&mut state.reports, eod, delayed);
                     } else if self.direct_ties() {
                         self.order_first(&mut state.reports, base + i as u64, delayed);
                     }
-                    if state
+                    if direct_emit {
+                        let offset = base + i as u64;
+                        let mut stopped = false;
+                        for key in state.reports.ready.drain(..) {
+                            let ev = key >> 1;
+                            let adjusted = key & 1;
+                            let bit = if adjusted == 0 && ev < 128 {
+                                1u128 << ev
+                            } else {
+                                0
+                            };
+                            if claimed & bit == 0 {
+                                claimed |= bit & single_mask;
+                                if report(ev, 0, offset - adjusted as u64) {
+                                    stopped = true;
+                                    break;
+                                }
+                            }
+                        }
+                        state.reports.ready.clear();
+                        if stopped {
+                            return Some(true);
+                        }
+                    } else if state
                         .reports
                         .emit(self, Some(&state.next), base + i as u64, report)
                     {
@@ -1184,32 +1640,149 @@ impl Limex {
                     }
                 } else if !emitted {
                     cache.store(id, columns[byte as usize], next);
-                } else if !RESIDUAL && cache.eager.is_none() && event != UNKNOWN {
-                    // This row may have other accepting columns. Only tag
-                    // those producing exactly the same unadjusted report.
-                    let prior = &mut cache.subsets[id].core;
-                    if *prior == UNKNOWN || *prior == event {
-                        *prior = event;
-                        cache.store(id, columns[byte as usize], next | ACCEPTING);
+                } else if !RESIDUAL && cache.eager.is_none() {
+                    let col = columns[byte as usize];
+                    if event != UNKNOWN {
+                        let prior = &mut cache.subsets[id].core;
+                        if *prior == UNKNOWN || *prior == event {
+                            *prior = event;
+                            if !cache.cores.is_empty() && event < 128 {
+                                cache.cores[id] = event as u8;
+                            }
+                            cache.has_accepting = true;
+                            cache.store(id, col, next | ACCEPTING);
+                        } else {
+                            cache.subsets[id].flags |= 4;
+                            cache.has_accepting = true;
+                            cache.set_override(id, col, u32::from(event));
+                            cache.store(id, col, next | OVERRIDE);
+                        }
+                    } else if let Some((start, count)) = multi_events {
+                        cache.subsets[id].flags |= 4;
+                        cache.has_accepting = true;
+                        let packed = (1u32 << 31) | ((start as u32) << 8) | (count as u32);
+                        cache.set_override(id, col, packed);
+                        cache.store(id, col, next | OVERRIDE);
                     }
                 }
             }
             id = next as usize;
             materialized = id;
         }
-        if materialized != id {
-            cache.restore(id, &mut state.current);
-        }
         state.previous = len.checked_sub(1).map(|i| data[i]).or(state.previous);
         state.offset = base + len as u64;
         if RESIDUAL {
+            if materialized != id {
+                cache.restore(id, &mut state.current);
+            }
             Some(false)
         } else if final_lf {
+            if materialized != id {
+                cache.restore(id, &mut state.current);
+            }
             self.consume(state, b'\n', None, true, eod, report)
                 .then_some(true)
         } else if !eod && !cache.may_report(id, self) {
+            if materialized != id {
+                cache.restore(id, &mut state.current);
+            }
+            Some(false)
+        } else if direct_emit
+            && cache.eager.is_none()
+            && self.looks & (UNICODE | UTF8_BOUNDARY) == 0
+            && !cache.may_report(id, self)
+        {
+            Some(false)
+        } else if direct_emit
+            && cache.eager.is_none()
+            && self.looks & (UNICODE | UTF8_BOUNDARY) == 0
+        {
+            if cache.eod_cache.len() <= id {
+                cache.eod_cache.resize(cache.subsets.len(), EOD_UNKNOWN);
+            }
+            let cached = cache.eod_cache[id];
+            if cached == EOD_NONE {
+                return Some(false);
+            }
+            let end_offset = state.offset;
+            if cached == EOD_UNCACHEABLE {
+                if materialized != id {
+                    cache.restore(id, &mut state.current);
+                }
+                return None;
+            }
+            if cached == EOD_UNKNOWN {
+                if materialized != id {
+                    state.cache.restore(id, &mut state.current);
+                }
+                let mut collected = Vec::<(usize, u64)>::new();
+                let mut cacheable = true;
+                self.right_edge::<false>(state, true, false, false, &mut |ev, _from, to| {
+                    if to != end_offset || u16::try_from(ev).is_err() {
+                        cacheable = false;
+                    }
+                    collected.push((ev, to));
+                    false
+                });
+                let cache = &mut state.cache;
+                let entry = if collected.is_empty() {
+                    EOD_NONE
+                } else if cacheable && collected.len() == 1 {
+                    collected[0].0 as u32
+                } else if cacheable && collected.len() <= 255 {
+                    let start = cache.accept_events.len();
+                    if start < 0x007f_fffe {
+                        cache
+                            .accept_events
+                            .extend(collected.iter().map(|&(ev, _)| ev as u16));
+                        (1u32 << 31) | ((start as u32) << 8) | (collected.len() as u32)
+                    } else {
+                        EOD_UNCACHEABLE
+                    }
+                } else {
+                    EOD_UNCACHEABLE
+                };
+                cache.eod_cache[id] = entry;
+                for (ev, to) in collected {
+                    let bit = if to == end_offset && ev < 128 {
+                        1u128 << ev
+                    } else {
+                        0
+                    };
+                    if claimed & bit == 0 {
+                        claimed |= bit & single_mask;
+                        if report(ev, 0, to) {
+                            return Some(true);
+                        }
+                    }
+                }
+                return Some(false);
+            }
+            if cached & (1u32 << 31) == 0 {
+                let event = cached as usize;
+                let bit = if event < 128 { 1u128 << event } else { 0 };
+                if claimed & bit == 0 && report(event, 0, end_offset) {
+                    return Some(true);
+                }
+            } else {
+                let start = ((cached >> 8) & 0x007f_ffff) as usize;
+                let count = (cached & 0xff) as usize;
+                for k in start..start + count {
+                    let event = cache.accept_events[k] as usize;
+                    let bit = if event < 128 { 1u128 << event } else { 0 };
+                    if claimed & bit == 0 {
+                        claimed |= bit & single_mask;
+                        if report(event, 0, end_offset) {
+                            return Some(true);
+                        }
+                    }
+                }
+            }
             Some(false)
         } else {
+            if materialized != id {
+                cache.restore(id, &mut state.current);
+            }
             None
         }
     }
@@ -2137,7 +2710,10 @@ mod lazy_tests {
                 }
             }
             assert!(!optimized.cache.wide.is_empty());
-            assert_eq!(optimized.cache.rows.is_empty(), seeded);
+            assert_eq!(
+                optimized.cache.rows.is_empty() && optimized.cache.flat.is_empty(),
+                seeded
+            );
         }
     }
 }

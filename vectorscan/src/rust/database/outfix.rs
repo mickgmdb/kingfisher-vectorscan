@@ -482,6 +482,7 @@ fn finish(mode: ScanMode, dfa: Outfix, once: bool, patterns: Vec<Pattern>) -> Co
         Plan::Direct
     };
     CompiledDatabase(Arc::new(Program {
+        single_eligible: [0; 2],
         shared: None,
         checksum: Default::default(),
         binding: None,

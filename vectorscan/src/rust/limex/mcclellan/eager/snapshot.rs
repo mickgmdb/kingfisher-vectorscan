@@ -122,7 +122,7 @@ impl Limex {
                 len,
                 offset,
                 live: 0,
-                accepts: Some(false),
+                flags: 1,
             });
             offset += u32::from(len);
         }

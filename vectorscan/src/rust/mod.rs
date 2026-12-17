@@ -167,6 +167,7 @@ struct Program {
     indices: Vec<report::Index>,
     slots: Vec<usize>,
     reports: report::Plan,
+    single_eligible: [u64; 2],
 
     logic: logical::Logic,
 }
@@ -268,6 +269,7 @@ impl Program {
         let mut ordered_candidates = false;
         let mut slots = Vec::with_capacity(patterns.len());
         let mut som_aliases = false;
+        let mut small_write_som_poisoned = false;
         let mut alternatives = std::collections::BTreeMap::new();
         let mut hirs = Vec::with_capacity(patterns.len());
         let mut indices = Vec::with_capacity(patterns.len());
@@ -362,6 +364,7 @@ impl Program {
                 hir
             };
             ordered_candidates |= single && !hir.properties().look_set().is_empty();
+            small_write_som_poisoned |= som && (!ext.is_empty() || !report::pure_literal_som(&hir));
             // The leftmost start is a minimum over every SOM expression with
             // this ID at this end offset. Let the position graph merge them.
             if let Some(entry) = merge {
@@ -397,6 +400,7 @@ impl Program {
                 &mut indices,
                 &mut hirs,
                 !streaming,
+                !small_write_som_poisoned,
                 &mut mapping,
             );
         let minimum_width = if streaming || fuzzy {
@@ -664,7 +668,7 @@ impl Program {
                 ),
                 _ => false,
             };
-        Ok(Arc::new(Self {
+        let mut program = Self {
             reports: if classes {
                 report::Plan::Classes
             } else if patterns.len() == 1
@@ -682,9 +686,7 @@ impl Program {
             } else if ordered
                 || (!fuzzy
                     && adjusted
-                    && patterns
-                        .iter()
-                        .all(|p| !p.flags.intersects(Flag::SOM_LEFTMOST | Flag::COMBINATION)))
+                    && !patterns.iter().any(|p| p.flags.contains(Flag::COMBINATION)))
             {
                 report::Plan::OrderedAliases
             } else if som_aliases {
@@ -697,6 +699,7 @@ impl Program {
                     singlematch,
                 )
             },
+            single_eligible: [0; 2],
             shared: None,
             checksum: Default::default(),
             binding: None,
@@ -715,7 +718,44 @@ impl Program {
             slots,
 
             logic,
-        }))
+        };
+        program.single_eligible = program.compute_single_eligible();
+        Ok(Arc::new(program))
+    }
+
+    fn compute_single_eligible(&self) -> [u64; 2] {
+        if !matches!(
+            self.reports,
+            report::Plan::Offsets | report::Plan::Exhaustion
+        ) || self
+            .patterns
+            .iter()
+            .any(|p| p.flags.contains(Flag::COMBINATION))
+        {
+            return [0; 2];
+        }
+        let mut mask = [0u64; 2];
+        for (inner, &source) in self.indices.iter().enumerate().take(128) {
+            if source.adjusted() {
+                continue;
+            }
+            let idx = source.source();
+            if self.ext.get(idx).is_some() {
+                continue;
+            }
+            let key = self.slots[idx];
+            let p = &self.patterns[key];
+            let p_src = &self.patterns[idx];
+            if p.flags.contains(Flag::SINGLEMATCH)
+                && !p.flags.contains(Flag::QUIET)
+                && !p_src.flags.contains(Flag::QUIET)
+                && !p.flags.contains(Flag::SOM_LEFTMOST)
+                && !p_src.flags.contains(Flag::SOM_LEFTMOST)
+            {
+                mask[inner >> 6] |= 1u64 << (inner & 63);
+            }
+        }
+        mask
     }
 
     fn size(&self) -> usize {
@@ -1129,6 +1169,7 @@ impl Program {
             ),
             Engine::Limex(nfa) => {
                 let state = state.as_mut().unwrap();
+                state.single_eligible = self.single_eligible;
                 if let Some(floating) = &self.floating {
                     floating.scan(
                         &mut scratch.floating,
@@ -1146,8 +1187,7 @@ impl Program {
                                 .get_or_insert_with(|| Box::new(groups::BlockScratch::new()));
                             groups.block(nfa, state, data, &mut scratch.enabled, block, &mut report)
                         } else {
-                            groups.select(data, &mut scratch.enabled);
-                            scratch.enabled.contains(&true) && {
+                            groups.select(data, &mut scratch.enabled) && {
                                 nfa.enable_block(state, &mut scratch.enabled, data.len());
                                 nfa.scan(state, data, eod, &mut report)
                             }

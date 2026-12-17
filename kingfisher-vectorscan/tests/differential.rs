@@ -1782,6 +1782,66 @@ fn singlematch_quiet_aliases_share_exhaustion_and_priority() {
 }
 
 #[test]
+fn singlematch_quiet_aliases_with_som_leftmost() {
+    for (extra, extra_flags) in [
+        (b"zzz".as_slice(), Flag::SOM_LEFTMOST),
+        (b"zzz".as_slice(), Flag::SOM_LEFTMOST | Flag::CASELESS),
+        (b"a".as_slice(), Flag::SOM_LEFTMOST),
+        (b"z+".as_slice(), Flag::SOM_LEFTMOST),
+        (b"a[bc]".as_slice(), Flag::SOM_LEFTMOST),
+    ] {
+        for (plain, adjusted, text) in [
+            ("ab", r"a\B", "ab"),
+            ("β.", r"β\b", "βa"),
+            ("β", r"\b", "Ⅻβx!"),
+            (r"\b.{1,2}", r".{1,2}\b", "a汉2é"),
+        ] {
+            let f = Flag::SINGLEMATCH | Flag::UTF8 | Flag::ALLOWEMPTY;
+            for (plain_flags, adjusted_flags) in [(f | Flag::QUIET, f), (f, f | Flag::QUIET)] {
+                let patterns = [
+                    pat(3, plain.as_bytes(), plain_flags),
+                    pat(3, adjusted.as_bytes(), adjusted_flags),
+                    pat(9, extra, extra_flags),
+                ];
+                let padded = format!("{text}{}", " ".repeat(80));
+                blocks(&patterns, &[text.as_bytes(), padded.as_bytes()]);
+                let mode = kingfisher_vectorscan::ScanMode::STREAM
+                    | kingfisher_vectorscan::ScanMode::SOM_LARGE;
+                let nsdb = StreamingDatabase::with_mode(patterns.to_vec(), mode).unwrap();
+                let rsdb = rust::StreamingDatabase::with_mode(patterns.to_vec(), mode).unwrap();
+                let nsd = nsdb.create_scanner().unwrap();
+                let rsd = rsdb.create_scanner().unwrap();
+                let bytes = text.as_bytes();
+                for split in 0..=bytes.len() {
+                    let mut expected = Vec::new();
+                    let mut actual = Vec::new();
+                    let mut ns = nsd.open_stream().unwrap();
+                    let mut rs = rsd.open_stream().unwrap();
+                    for chunk in [&bytes[..split], &bytes[split..]] {
+                        ns.scan(chunk, collect(&mut expected)).unwrap();
+                        rs.scan(chunk, collect(&mut actual)).unwrap();
+                    }
+                    ns.close(collect(&mut expected)).unwrap();
+                    rs.close(collect(&mut actual)).unwrap();
+                    expected.sort_unstable();
+                    actual.sort_unstable();
+                    assert_eq!(actual, expected, "stream split at {split}");
+                }
+            }
+        }
+    }
+    // Also combine SOM_LEFTMOST aliases on one ID with SINGLEMATCH|QUIET aliases on another.
+    let f = Flag::SINGLEMATCH | Flag::UTF8 | Flag::ALLOWEMPTY;
+    let mixed = [
+        pat(3, b"ab", f | Flag::QUIET),
+        pat(3, br"a\B", f),
+        pat(9, b"ab", Flag::SOM_LEFTMOST),
+        pat(9, b"b", Flag::SOM_LEFTMOST),
+    ];
+    blocks(&mixed, &[b"ab", format!("ab{}", " ".repeat(80)).as_bytes()]);
+}
+
+#[test]
 fn singlematch_boundary_and_optional_consuming_arm() {
     for flags in [Flag::empty(), Flag::UTF8] {
         for expr in [

@@ -100,7 +100,12 @@ impl Noodle {
     }
 
     /// Scan from byte offset start. Return true if the callback stopped scanning.
+    #[inline]
     pub fn scan(&self, data: &[u8], start: usize, mut callback: impl FnMut(usize) -> bool) -> bool {
+        self.scan_dyn(data, start, &mut callback)
+    }
+
+    fn scan_dyn(&self, data: &[u8], start: usize, callback: &mut dyn FnMut(usize) -> bool) -> bool {
         let Some(data) = data.get(start..) else {
             return false;
         };

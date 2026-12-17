@@ -343,7 +343,8 @@ fn restore_tables(
             &mut indices,
             groups.as_ref().and_then(|g| g.roots.as_deref()),
         );
-    Some(CompiledDatabase(Arc::new(Program {
+    let mut program = Program {
+        single_eligible: [0; 2],
         shared: None,
         checksum: Default::default(),
         binding: None,
@@ -374,7 +375,9 @@ fn restore_tables(
             super::report::Plan::Offsets
         },
         logic: Default::default(),
-    })))
+    };
+    program.single_eligible = program.compute_single_eligible();
+    Some(CompiledDatabase(Arc::new(program)))
 }
 
 #[cfg(test)]

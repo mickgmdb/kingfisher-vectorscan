@@ -33,8 +33,13 @@ pub(super) struct Groups {
     always: Box<[bool]>,
     inactive: usize,
     requirements: Box<[u64]>,
+    req_indices: Box<[(u16, u64)]>,
     gates: Box<[Option<runs::Gate>]>,
     anchors: Box<[(usize, ByteSet)]>,
+    anchor_table: Option<Box<[u64; 256]>>,
+    anchor_indices: Box<[u16]>,
+    anchor_always_mask: u64,
+    always_non_anchor: bool,
     classes: Box<[ByteSet]>,
     checks: Box<[Check<u16>]>,
 }
@@ -77,6 +82,15 @@ impl ByteSet {
 
     fn contains(&self, b: u8) -> bool {
         self.0[b as usize / 64] & (1 << (b % 64)) != 0
+    }
+
+    #[inline]
+    fn is_subset_of(self, other: Self) -> bool {
+        ((self.0[0] & !other.0[0])
+            | (self.0[1] & !other.0[1])
+            | (self.0[2] & !other.0[2])
+            | (self.0[3] & !other.0[3]))
+            == 0
     }
 
     fn include(&mut self, h: &Hir) {
@@ -1346,7 +1360,7 @@ impl Groups {
             consumers.extend(list);
             packed.push(Trigger::new(&word, start, consumers.len())?);
         }
-        Some(Self {
+        let mut groups = Self {
             roots: None,
             pair_batches: Box::default(),
             spans: if prefix {
@@ -1358,19 +1372,61 @@ impl Groups {
                 Box::default()
             },
             anchors: anchors.into_boxed_slice(),
+            anchor_table: None,
+            anchor_indices: Box::default(),
+            anchor_always_mask: 0,
+            always_non_anchor: false,
             classes: classes.into_boxed_slice(),
             checks: checks.into_boxed_slice(),
             gates: gates.into_boxed_slice(),
             requirements: requirements.into_boxed_slice(),
+            req_indices: Box::default(),
             matcher,
             triggers: packed.into_boxed_slice(),
             consumers: consumers.into_boxed_slice(),
             always: always.into_boxed_slice(),
             inactive,
-        })
+        };
+        groups.init_fast_tables();
+        Some(groups)
     }
 
-    pub(super) fn select(&self, data: &[u8], enabled: &mut Vec<bool>) {
+    pub(super) fn init_fast_tables(&mut self) {
+        let mut table = None;
+        let mut indices = Vec::new();
+        let mut always_mask = 0u64;
+        if !self.anchors.is_empty() && self.anchors.len() <= 64 {
+            let mut tbl = Box::new([0u64; 256]);
+            for (bit, &(index, mask)) in self.anchors.iter().enumerate() {
+                let m = 1u64 << bit;
+                indices.push(index as u16);
+                if self.always[index] {
+                    always_mask |= m;
+                }
+                for b in 0..256usize {
+                    if mask.contains(b as u8) {
+                        tbl[b] |= m;
+                    }
+                }
+            }
+            table = Some(tbl);
+        }
+        self.anchor_table = table;
+        self.anchor_indices = indices.into_boxed_slice();
+        self.anchor_always_mask = always_mask;
+        self.always_non_anchor = self.always.iter().enumerate().any(|(i, &on)| {
+            on && self.requirements.get(i).copied().unwrap_or(0) == 0
+                && !self.anchors.iter().any(|&(idx, _)| idx == i)
+        });
+        self.req_indices = self
+            .requirements
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &r)| (r != 0).then_some((i as u16, r)))
+            .collect();
+    }
+
+    pub(super) fn select(&self, data: &[u8], enabled: &mut Vec<bool>) -> bool {
         enabled.clear();
         enabled.extend_from_slice(&self.always);
         let mut remaining = self.inactive;
@@ -1411,34 +1467,110 @@ impl Groups {
             remaining == 0
         });
 
-        for &(index, mask) in self.anchors.iter() {
-            if enabled[index] && !data.iter().take(RANGE).all(|&b| mask.contains(b)) {
-                enabled[index] = false;
+        if let Some(tbl) = &self.anchor_table {
+            let live_mask = if remaining == self.inactive {
+                self.anchor_always_mask
+            } else {
+                let mut m = self.anchor_always_mask;
+                for (k, &idx) in self.anchor_indices.iter().enumerate() {
+                    if enabled[idx as usize] {
+                        m |= 1u64 << k;
+                    }
+                }
+                m
+            };
+            if live_mask != 0 {
+                let mut alive = live_mask;
+                let slice = &data[..data.len().min(RANGE)];
+                let mut chunks = slice.chunks_exact(4);
+                for c in &mut chunks {
+                    alive &= tbl[c[0] as usize]
+                        & tbl[c[1] as usize]
+                        & tbl[c[2] as usize]
+                        & tbl[c[3] as usize];
+                    if alive == 0 {
+                        break;
+                    }
+                }
+                if alive != 0 {
+                    for &b in chunks.remainder() {
+                        alive &= tbl[b as usize];
+                        if alive == 0 {
+                            break;
+                        }
+                    }
+                }
+                let mut dead = live_mask & !alive;
+                while dead != 0 {
+                    let k = dead.trailing_zeros() as usize;
+                    dead &= dead - 1;
+                    enabled[self.anchor_indices[k] as usize] = false;
+                }
             }
+        } else if !self.anchors.is_empty() {
+            let mut observed = None;
+            for &(index, mask) in self.anchors.iter() {
+                if !enabled[index] {
+                    continue;
+                }
+                let seen = *observed.get_or_insert_with(|| {
+                    let mut set = ByteSet::NONE;
+                    for &b in &data[..data.len().min(RANGE)] {
+                        set.insert(b);
+                    }
+                    set
+                });
+                if !seen.is_subset_of(mask) {
+                    enabled[index] = false;
+                }
+            }
+        }
+        // On short buffers a single pass over the eight run classes is cheaper
+        // than repeated per-rule scans.
+        if data.len() <= 256 {
+            if !self.req_indices.is_empty()
+                && self
+                    .req_indices
+                    .iter()
+                    .any(|&(idx, _)| enabled[idx as usize])
+            {
+                let observed = runs::observed(data);
+                for &(idx, needed) in self.req_indices.iter() {
+                    enabled[idx as usize] &= needed & !observed == 0;
+                }
+            }
+            return self.always_non_anchor || enabled.contains(&true);
         }
         // For a handful of live rules, try a single necessary run on
         // each one. Otherwise share the eight-class scan over the buffer.
-        let mut pending = enabled
-            .iter_mut()
-            .zip(self.requirements.iter())
-            .filter(|(on, needed)| **on && **needed != 0);
-        let mut check_all = false;
-        for _ in 0..4 {
-            let Some((on, &needed)) = pending.next() else {
-                return;
-            };
-            if runs::permits(data, needed) {
-                check_all = true;
-                break;
+        if !self.req_indices.is_empty() {
+            let mut checked = 0usize;
+            let mut check_all = false;
+            let mut more = false;
+            for &(idx, needed) in self.req_indices.iter() {
+                if !enabled[idx as usize] {
+                    continue;
+                }
+                if checked < 4 {
+                    checked += 1;
+                    if runs::permits(data, needed) {
+                        check_all = true;
+                        break;
+                    }
+                    enabled[idx as usize] = false;
+                } else {
+                    more = true;
+                    break;
+                }
             }
-            *on = false;
-        }
-        if check_all || pending.next().is_some() {
-            let observed = runs::observed(data);
-            for (on, &needed) in enabled.iter_mut().zip(self.requirements.iter()) {
-                *on &= needed & !observed == 0;
+            if check_all || more {
+                let observed = runs::observed(data);
+                for &(idx, needed) in self.req_indices.iter() {
+                    enabled[idx as usize] &= needed & !observed == 0;
+                }
             }
         }
+        self.always_non_anchor || enabled.contains(&true)
     }
 
     pub(super) fn heap_bytes(&self) -> usize {
@@ -1448,8 +1580,11 @@ impl Groups {
             + size_of_val(&*self.spans)
             + self.always.len()
             + size_of_val(&*self.requirements)
+            + size_of_val(&*self.req_indices)
             + size_of_val(&*self.gates)
             + size_of_val(&*self.anchors)
+            + self.anchor_table.as_deref().map_or(0, size_of_val)
+            + size_of_val(&*self.anchor_indices)
             + size_of_val(&*self.classes)
             + size_of_val(&*self.checks)
             + self.matcher.heap_bytes()

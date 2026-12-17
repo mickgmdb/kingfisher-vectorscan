@@ -247,6 +247,15 @@ impl Shufti {
         width: usize,
         mut on_end: impl FnMut(usize) -> bool,
     ) -> RunScan {
+        self.scan_runs_dyn(data, width, &mut on_end)
+    }
+
+    fn scan_runs_dyn(
+        &self,
+        data: &[u8],
+        width: usize,
+        on_end: &mut dyn FnMut(usize) -> bool,
+    ) -> RunScan {
         debug_assert!(data.len() >= width && (16..=32).contains(&width));
         #[cfg(target_arch = "x86_64")]
         if data.len() >= 64 && std::arch::is_x86_feature_detected!("avx512bw") {

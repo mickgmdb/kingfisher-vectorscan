@@ -13,7 +13,9 @@ It requires no CMake, Boost, native archive, or C++ runtime.
 | [kingfisher-vectorscan-sys](kingfisher-vectorscan-sys) | Raw Rust bindings using the Rust C ABI by default |
 
 **Port in progress.** See [PORT_PROGRESS.md](PORT_PROGRESS.md) for what is
-verified, the platform matrix, benchmarks, and remaining work. Rust and
+verified, the platform matrix, benchmarks, and remaining work, and
+[ARCHITECTURE.md](ARCHITECTURE.md) ([detailed guide](vectorscan/ARCHITECTURE.md))
+for the architecture and comparison with C/C++ Vectorscan 5.4.13. Rust and
 native caches use distinct formats. The Rust loader can import some 5.4.13
 literal sets and standalone Sheng, McSheng and McClellan DFAs with simple reports. Retain original
 patterns for other databases.

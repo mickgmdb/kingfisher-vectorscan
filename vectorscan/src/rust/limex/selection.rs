@@ -157,8 +157,15 @@ impl Limex {
         state.prefer_compact_cache();
         if len <= 512 && self.reports < 128 && state.cache.has_accepting_rows() {
             if let Some(previous) = &state.selection {
+                let mut changed = false;
                 for (on, &active) in enabled.iter_mut().zip(&previous.enabled) {
+                    if *on && !active {
+                        changed = true;
+                    }
                     *on |= active;
+                }
+                if !changed {
+                    return;
                 }
             }
         }
@@ -2307,7 +2314,7 @@ impl Limex {
         let last = end && self.looks & super::FINAL_LF != 0 && data.last() == Some(&b'\n');
         let len = data.len() - last as usize;
         if !REQUIRED && cached && !state.current.live.is_empty() {
-            if self.determinized::<true>(state, &data[..len], end, report) == Some(true) {
+            if self.determinized::<true>(state, &data[..len], end, 0, report) == Some(true) {
                 return true;
             }
         } else {

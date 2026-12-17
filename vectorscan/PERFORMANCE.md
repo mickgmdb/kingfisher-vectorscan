@@ -1202,3 +1202,52 @@ Native worker scratch was 234,469 bytes. Rust estimated 32,304 bytes
 initially and up to 43,292 after scanning individual files. These API
 counts exclude other process allocations. See [Round 233](../PORT_PROGRESS.md#round-233--kingfisher-backend-review)
 for the compatibility findings and a stream regression test.
+
+## Round 235 · Cross-platform Kingfisher SDK and corpus verification
+
+Round 235 eliminated the x64 warm-scan Kingfisher SDK regression seen on
+snapshot 220 and earlier, cut `vectorscan` `.text` size by 50.7% via
+matcher de-monomorphization (`Matcher::scan`, `Noodle::scan`, and
+`Shufti::scan_runs`), and accelerated LimEx/McClellan DFA execution and
+group anchor filtering.
+
+### Kingfisher SDK (`benchmark_kingfisher.py`)
+
+Each cell reports the Rust median followed by the native Vectorscan 5.4.13
+median across alternating accepted pairs (5 trials on macOS ARM64, Linux
+x64, and Linux ARM64; 6 trials on Windows x64; all pairs passed the 93% CPU
+threshold and matched all 588 callbacks and 357 findings in order). Times
+are milliseconds; peak memory is RSS (Unix) or peak working set (Windows)
+in MiB.
+
+| Platform | Compile and store | Reload | First scan | Warm scan | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| macOS ARM64 | 93.56 / 3,358.03 | 44.39 / 155.08 | 9.27 / 10.45 | 1.729 / 2.018 | 164.9 / 252.7 |
+| Linux ARM64 | 202.38 / 7,017.67 | 120.94 / 316.16 | 24.36 / 25.51 | 5.76 / 6.66 | 112.4 / 124.5 |
+| Linux x64 | 192.34 / 10,943.94 | 116.50 / 288.66 | 23.22 / 22.60 | 4.661 / 4.941 | 114.3 / 126.2 |
+| Windows x64 MSVC | 290.21 / 8,849.69 | 185.99 / 503.20 | 29.95 / 31.52 | 7.043 / 7.241 | 114.7 / 125.1 |
+
+Paired Rust/native median changes (negative latency/memory and higher
+throughput ratios favor Rust):
+
+| Platform | First latency | Warm latency | Plain throughput | Peak memory |
+| --- | ---: | ---: | ---: | ---: |
+| macOS ARM64 | -9.8% | -13.6% | 2.58× (1,491 / 578 MiB/s) | -34.9% |
+| Linux ARM64 | -4.5% | -10.9% | 1.83× (539 / 295 MiB/s) | -9.6% |
+| Linux x64 | +2.2% | -5.8% | 1.75× (687 / 390 MiB/s) | -9.4% |
+| Windows x64 MSVC | -4.5% | -2.8% | 1.36× (486 / 359 MiB/s) | -8.3% |
+
+### Corpus, small-pattern, memory, and parity suites
+
+| Platform | Corpus rates | `check_small --enforce` | `check_memory --enforce` | `differential` / `hscollider` | C++ `unit` / `chimera` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| macOS ARM64 | 116/116 (`regressions=0`) | 219/219 (medians 1.85×–3.06×) | 76/76 | 91/91, 25/25 | 2,998, 262 |
+| Linux ARM64 | 116/116 (`regressions=0`) | 219/219 (medians 2.17×–3.18×) | 76/76 | 91/91, 25/25 | 2,998, 262 |
+| Linux x64 | 116/116 (`regressions=0`) | 219/219 (medians 3.18×–4.62×) | 76/76 | 91/91, 25/25 | 4,150, 262 |
+| Windows x64 MSVC | 115/116 (`split/first` -0.75%; all stream 0 regressions) | 219/219 (medians 3.23×–4.28×) | 76/76 | 91/91, 25/25 | — |
+
+On Linux x64, `block-matches individual/first` in `benchmark_corpus.py`
+reached 25.49 vs 22.19 MiB/s (+14.9%) and combined `reload_ms +
+examples_first_ms` in the SDK benchmark was 139.7 vs 311.3 ms (2.23×
+faster). On Windows x64, `block-matches split/first` measured 23.76 vs
+23.94 MiB/s (-0.75%) while `split/warm` beat native at 25.43 vs 24.17 MiB/s.
